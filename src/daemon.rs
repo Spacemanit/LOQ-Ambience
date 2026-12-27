@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -106,18 +107,29 @@ impl SharedState {
     }
 }
 
-/// Spawns `loq-ambience daemon` detached in the background if not already running.
+/// Spawns `loq-ambience daemon` fully detached in its own session (no controlling TTY)
+/// so closing the terminal window never sends SIGHUP to kill the background daemon.
 pub fn ensure_daemon_running() -> Result<()> {
     if daemon_is_running() {
         return Ok(());
     }
     let exe = std::env::current_exe().context("failed to determine current executable path")?;
-    Command::new(exe)
-        .arg("daemon")
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+
+    // SAFETY: setsid() and signal(SIGHUP, SIG_IGN) are async-signal-safe POSIX calls.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+
+    cmd.spawn()
         .context("failed to spawn background loq-ambience daemon")?;
 
     // Wait up to 2 seconds for socket readiness
@@ -151,6 +163,11 @@ pub fn run_daemon() -> Result<()> {
         let _ = ctrlc::set_handler(move || {
             r.store(false, Ordering::SeqCst);
         });
+        // Ignore SIGHUP so closing the launching terminal window never kills the daemon
+        // (ctrlc with `termination` hooks SIGHUP too, so override it after set_handler).
+        unsafe {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        }
     }
 
     let started = Instant::now();
