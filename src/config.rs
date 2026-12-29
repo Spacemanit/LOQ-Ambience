@@ -71,7 +71,7 @@ impl LightMode {
 
     pub fn description(self) -> &'static str {
         match self {
-            LightMode::Ambient => "Reflects live Hyprland display colors across 24 zones",
+            LightMode::Ambient => "Reflects live Wayland display colors across keyboard zones",
             LightMode::Static => "Uniform color across the entire keyboard",
             LightMode::Gradient => "Smooth multi-stop color sweep across zones",
             LightMode::Wave => "Flowing spectrum or dual-tone animation",
@@ -291,6 +291,8 @@ pub struct DaemonSnapshot {
     pub config: Config,
     pub hid_connected: bool,
     pub hid_device_name: String,
+    #[serde(default)]
+    pub hid_protocol: String,
     pub hid_path: String,
     pub hid_error: Option<String>,
     pub lamp_count: usize,

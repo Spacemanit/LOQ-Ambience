@@ -2,7 +2,7 @@
 name = "loq-ambience"
 version = "0.1.0"
 edition = "2021"
-description = "Real-time Aura / Ambilight RGB keyboard controller & OLED Bento TUI for Lenovo LOQ (HID LampArray) on Hyprland"
+description = "Real-time Aura / Ambilight RGB keyboard controller & OLED Bento TUI for Lenovo LOQ / Legion (HID LampArray & ITE 4-Zone) on Wayland"
 
 [[bin]]
 name = "loq-ambience"

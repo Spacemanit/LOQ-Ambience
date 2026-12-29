@@ -3,7 +3,7 @@ use crate::capture::ScreenCapturer;
 use crate::color::Rgb;
 use crate::config::{socket_path, Config, DaemonSnapshot, LampPos, LightMode, LogEntry};
 use crate::effects::EffectsEngine;
-use crate::hid::{default_24_zone_layout, LampArrayDevice};
+use crate::hid::{default_preview_layout, KeyboardDevice};
 use crate::ipc::{daemon_is_running, IpcRequest, IpcResponse};
 use crate::matugen::MatugenTheme;
 use anyhow::{Context, Result};
@@ -25,6 +25,7 @@ struct SharedState {
     config: Config,
     hid_connected: bool,
     hid_device_name: String,
+    hid_protocol: String,
     hid_path: String,
     hid_error: Option<String>,
     lamps: Vec<LampPos>,
@@ -45,12 +46,13 @@ struct SharedState {
 
 impl SharedState {
     fn new(config: Config) -> Self {
-        let lamps = default_24_zone_layout();
+        let (lamps, preview_name) = default_preview_layout();
         let n = lamps.len();
         Self {
             config,
             hid_connected: false,
-            hid_device_name: "Virtual 24-Zone Preview".to_string(),
+            hid_device_name: preview_name,
+            hid_protocol: "Virtual".to_string(),
             hid_path: "none".to_string(),
             hid_error: None,
             lamps,
@@ -89,6 +91,7 @@ impl SharedState {
             config: self.config.clone(),
             hid_connected: self.hid_connected,
             hid_device_name: self.hid_device_name.clone(),
+            hid_protocol: self.hid_protocol.clone(),
             hid_path: self.hid_path.clone(),
             hid_error: self.hid_error.clone(),
             lamp_count: self.lamps.len(),
@@ -199,13 +202,14 @@ pub fn run_daemon() -> Result<()> {
     });
 
     // Hardware + capture + audio + matugen + effects state (owned on main loop thread)
-    let mut hid: Option<LampArrayDevice> = None;
+    let mut hid: Option<KeyboardDevice> = None;
     let mut last_hid_try = Instant::now() - Duration::from_secs(10);
     let mut capturer: Option<ScreenCapturer> = None;
     let mut last_cap_try = Instant::now() - Duration::from_secs(10);
     let mut audio = AudioAnalyzer::new();
     let mut matugen = MatugenTheme::default();
-    let mut engine = EffectsEngine::new(24);
+    let initial_zones = shared.lock().unwrap().lamps.len();
+    let mut engine = EffectsEngine::new(initial_zones);
 
     {
         let mut st = shared.lock().unwrap();
@@ -244,12 +248,13 @@ pub fn run_daemon() -> Result<()> {
         }
         if hid.is_none() && last_hid_try.elapsed() >= Duration::from_secs(5) {
             last_hid_try = Instant::now();
-            match LampArrayDevice::open_auto() {
+            match KeyboardDevice::open_auto() {
                 Ok(dev) => {
                     let name = format!(
                         "{} ({:04x}:{:04x})",
                         dev.info.name, dev.info.vid, dev.info.pid
                     );
+                    let proto = dev.protocol().label().to_string();
                     let path = dev.info.hidraw_path.to_string_lossy().to_string();
                     let lamps = dev.normalized_lamps.clone();
                     let count = dev.lamp_count();
@@ -257,11 +262,12 @@ pub fn run_daemon() -> Result<()> {
                         let mut st = shared.lock().unwrap();
                         st.hid_connected = true;
                         st.hid_device_name = name.clone();
+                        st.hid_protocol = proto.clone();
                         st.hid_path = path.clone();
                         st.hid_error = None;
                         st.lamps = lamps;
                         st.zone_colors.resize(count, Rgb::BLACK);
-                        st.push_log("OK", format!("HID LampArray online: {count} zones @ {path}"));
+                        st.push_log("OK", format!("{proto} online: {count} zones @ {path}"));
                     }
                     engine.resize(count);
                     last_sent_colors.clear();
@@ -325,7 +331,7 @@ pub fn run_daemon() -> Result<()> {
                         let mut st = shared.lock().unwrap();
                         st.capture_ok = true;
                         st.capture_status = "Wayland wlr-screencopy".to_string();
-                        st.push_log("OK", "Connected Hyprland wlr-screencopy");
+                        st.push_log("OK", "Connected Wayland wlr-screencopy");
                         capturer = Some(c);
                     }
                     Err(e) => {
@@ -560,7 +566,7 @@ fn handle_client(
         Ok(IpcRequest::ReconnectHid) => {
             let mut st = shared.lock().unwrap();
             st.reconnect_requested = true;
-            st.push_log("INFO", "Retrying HID LampArray connection...");
+            st.push_log("INFO", "Retrying HID keyboard connection...");
             IpcResponse::Ok {
                 message: "HID reconnect scheduled".to_string(),
             }

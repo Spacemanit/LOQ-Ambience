@@ -317,7 +317,7 @@ pub struct ScreenCapturer {
 impl ScreenCapturer {
     pub fn connect() -> Result<Self> {
         let conn = Connection::connect_to_env()
-            .map_err(|e| anyhow!("Wayland connection failed (is Hyprland running?): {e}"))?;
+            .map_err(|e| anyhow!("Wayland connection failed (is a Wayland compositor running?): {e}"))?;
         let mut queue = conn.new_event_queue::<WaylandState>();
         let qh = queue.handle();
         let display = conn.display();
@@ -555,9 +555,30 @@ fn sample_rect(
     )
 }
 
-fn map_region(nx: f32, ny: f32, region: CaptureRegion) -> (f32, f32, f32, f32) {
-    let half_w = 0.095;
-    let half_h = 0.14;
+fn is_single_row_layout(lamps: &[LampPos]) -> bool {
+    if lamps.is_empty() {
+        return false;
+    }
+    let min_y = lamps.iter().map(|l| l.ny).fold(f32::INFINITY, f32::min);
+    let max_y = lamps.iter().map(|l| l.ny).fold(f32::NEG_INFINITY, f32::max);
+    (max_y - min_y) < 0.05
+}
+
+fn map_region(
+    nx: f32,
+    ny: f32,
+    region: CaptureRegion,
+    single_row: bool,
+    zone_count: usize,
+) -> (f32, f32, f32, f32) {
+    // Adapt horizontal & vertical sampling windows so 4-zone (1-row) keyboards sample
+    // full vertical screen slices while 24-zone (6x4) keyboards keep exact grid cells.
+    let half_w = if single_row && zone_count > 0 {
+        (0.55 / zone_count as f32).clamp(0.095, 0.20)
+    } else {
+        0.095
+    };
+    let half_h = if single_row { 0.45 } else { 0.14 };
 
     match region {
         CaptureRegion::Full => (
@@ -567,41 +588,73 @@ fn map_region(nx: f32, ny: f32, region: CaptureRegion) -> (f32, f32, f32, f32) {
             (ny + half_h).min(1.0),
         ),
         CaptureRegion::Bottom => {
-            // Map keyboard Y (0..1) into bottom 42% of screen (0.58..1.0)
-            let sy = 0.58 + ny * 0.42;
-            (
-                (nx - half_w).max(0.0),
-                (sy - 0.09).max(0.55),
-                (nx + half_w).min(1.0),
-                (sy + 0.09).min(1.0),
-            )
+            if single_row {
+                (
+                    (nx - half_w).max(0.0),
+                    0.58,
+                    (nx + half_w).min(1.0),
+                    1.0,
+                )
+            } else {
+                // Map keyboard Y (0..1) into bottom 42% of screen (0.58..1.0)
+                let sy = 0.58 + ny * 0.42;
+                (
+                    (nx - half_w).max(0.0),
+                    (sy - 0.09).max(0.55),
+                    (nx + half_w).min(1.0),
+                    (sy + 0.09).min(1.0),
+                )
+            }
         }
         CaptureRegion::Center => {
-            let sx = 0.20 + nx * 0.60;
-            let sy = 0.20 + ny * 0.60;
-            (
-                (sx - 0.08).max(0.15),
-                (sy - 0.10).max(0.15),
-                (sx + 0.08).min(0.85),
-                (sy + 0.10).min(0.85),
-            )
+            if single_row {
+                let sx = 0.20 + nx * 0.60;
+                let hw = (half_w * 0.65).clamp(0.08, 0.14);
+                (
+                    (sx - hw).max(0.15),
+                    0.20,
+                    (sx + hw).min(0.85),
+                    0.80,
+                )
+            } else {
+                let sx = 0.20 + nx * 0.60;
+                let sy = 0.20 + ny * 0.60;
+                (
+                    (sx - 0.08).max(0.15),
+                    (sy - 0.10).max(0.15),
+                    (sx + 0.08).min(0.85),
+                    (sy + 0.10).min(0.85),
+                )
+            }
         }
         CaptureRegion::Edges => {
-            // Push sampling toward outer screen edges (true Ambilight glow)
-            let sx = if nx < 0.25 {
-                nx * 0.6
-            } else if nx > 0.75 {
-                0.85 + (nx - 0.75) * 0.6
+            if single_row {
+                if nx < 0.25 {
+                    (0.0, 0.10, 0.16, 0.90)
+                } else if nx > 0.75 {
+                    (0.84, 0.10, 1.0, 0.90)
+                } else if nx < 0.5 {
+                    (0.18, 0.0, 0.52, 0.16)
+                } else {
+                    (0.48, 0.84, 0.82, 1.0)
+                }
             } else {
-                nx
-            };
-            let sy: f32 = if ny < 0.5 { 0.08 } else { 0.90 };
-            (
-                (sx - 0.08).max(0.0),
-                (sy - 0.08).max(0.0),
-                (sx + 0.08).min(1.0),
-                (sy + 0.08).min(1.0),
-            )
+                // Push sampling toward outer screen edges (true Ambilight glow)
+                let sx = if nx < 0.25 {
+                    nx * 0.6
+                } else if nx > 0.75 {
+                    0.85 + (nx - 0.75) * 0.6
+                } else {
+                    nx
+                };
+                let sy: f32 = if ny < 0.5 { 0.08 } else { 0.90 };
+                (
+                    (sx - 0.08).max(0.0),
+                    (sy - 0.08).max(0.0),
+                    (sx + 0.08).min(1.0),
+                    (sy + 0.08).min(1.0),
+                )
+            }
         }
     }
 }
@@ -617,10 +670,12 @@ fn sample_zones(
     lamps: &[LampPos],
     region: CaptureRegion,
 ) -> Vec<Rgb> {
+    let single_row = is_single_row_layout(lamps);
+    let zone_count = lamps.len();
     lamps
         .iter()
         .map(|lamp| {
-            let (x0, y0, x1, y1) = map_region(lamp.nx, lamp.ny, region);
+            let (x0, y0, x1, y1) = map_region(lamp.nx, lamp.ny, region, single_row, zone_count);
             sample_rect(data, width, height, stride, format, y_invert, x0, y0, x1, y1)
         })
         .collect()
@@ -649,4 +704,35 @@ fn sample_strip(
             sample_rect(data, width, height, stride, format, y_invert, x0, y0, x1, y1)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hid::{default_24_zone_layout, default_4_zone_layout};
+
+    #[test]
+    fn single_row_detection_distinguishes_4_zone_and_24_zone() {
+        let z4 = default_4_zone_layout();
+        let z24 = default_24_zone_layout();
+        assert!(is_single_row_layout(&z4));
+        assert!(!is_single_row_layout(&z24));
+    }
+
+    #[test]
+    fn full_region_covers_screen_height_for_4_zone() {
+        let z4 = default_4_zone_layout();
+        let (x0, y0, x1, y1) = map_region(z4[0].nx, z4[0].ny, CaptureRegion::Full, true, z4.len());
+        assert!(x0 < x1);
+        assert!(y0 <= 0.06 && y1 >= 0.94);
+    }
+
+    #[test]
+    fn multi_row_24_zone_preserves_original_cell_windows() {
+        let z24 = default_24_zone_layout();
+        let (x0, y0, x1, y1) = map_region(z24[0].nx, z24[0].ny, CaptureRegion::Full, false, z24.len());
+        assert!(x0 < x1);
+        assert!(y0 < y1);
+        assert!((y1 - y0) < 0.35);
+    }
 }

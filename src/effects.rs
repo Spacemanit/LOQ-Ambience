@@ -222,17 +222,49 @@ fn render_audio_frame(
     }
 
     let bass: f32 = audio.bars.iter().take(4).sum::<f32>() / 4.0;
+    let min_y = lamps.iter().map(|l| l.ny).fold(f32::INFINITY, f32::min);
+    let max_y = lamps.iter().map(|l| l.ny).fold(f32::NEG_INFINITY, f32::max);
+    let single_row = (max_y - min_y) < 0.05;
+    let zone_count = lamps.len().max(1);
 
     lamps
         .iter()
-        .map(|l| {
-            // Map horizontal keyboard X to frequency band (low bass left -> crisp treble right)
-            let band_idx = ((l.nx * (nb - 1) as f32).round() as usize).min(nb - 1);
-            let band_val = (audio.bars[band_idx] * cfg.audio_gain).clamp(0.0, 1.0);
-            let peak_val = (audio.peaks[band_idx] * cfg.audio_gain).clamp(0.0, 1.0);
+        .enumerate()
+        .map(|(idx, l)| {
+            // Map horizontal keyboard X to frequency band (low bass left -> crisp treble right).
+            // For single-row layouts (e.g. 4-zone keyboards), pool across each zone's full slice
+            // of FFT bins so no frequency range is missed.
+            let (band_val, peak_val) = if single_row && zone_count < nb {
+                let start = (idx * nb) / zone_count;
+                let end = (((idx + 1) * nb) / zone_count).max(start + 1).min(nb);
+                let mut b_max = 0.0_f32;
+                let mut b_sum = 0.0_f32;
+                let mut p_max = 0.0_f32;
+                for i in start..end {
+                    let b = audio.bars[i];
+                    b_sum += b;
+                    if b > b_max {
+                        b_max = b;
+                    }
+                    if audio.peaks[i] > p_max {
+                        p_max = audio.peaks[i];
+                    }
+                }
+                let b_avg = b_sum / (end - start) as f32;
+                (
+                    ((b_avg * 0.55 + b_max * 0.45) * cfg.audio_gain).clamp(0.0, 1.0),
+                    (p_max * cfg.audio_gain).clamp(0.0, 1.0),
+                )
+            } else {
+                let band_idx = ((l.nx * (nb - 1) as f32).round() as usize).min(nb - 1);
+                (
+                    (audio.bars[band_idx] * cfg.audio_gain).clamp(0.0, 1.0),
+                    (audio.peaks[band_idx] * cfg.audio_gain).clamp(0.0, 1.0),
+                )
+            };
 
-            // Vertical meter feel across keyboard rows (bottom rows light first, upper rows light on louder hits)
-            let row_thresh = (1.0 - l.ny) * 0.55;
+            // Vertical meter feel across multi-row keyboards; full direct brightness on single-row keyboards
+            let row_thresh = if single_row { 0.0 } else { (1.0 - l.ny) * 0.55 };
             let bar_level = if audio.active {
                 let direct = ((band_val - row_thresh) / (1.0 - row_thresh).max(0.2)).clamp(0.0, 1.0);
                 let pulse = (bass * cfg.audio_gain * 0.35).clamp(0.0, 0.45);
@@ -248,4 +280,37 @@ fn render_audio_frame(
             base.scale(bar_level)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hid::{default_24_zone_layout, default_4_zone_layout};
+
+    #[test]
+    fn effects_engine_renders_4_zone_and_24_zone_frames() {
+        let mut engine = EffectsEngine::new(4);
+        let mut cfg = Config::default();
+        let matugen = MatugenTheme::default();
+        let audio = AudioState {
+            bars: vec![0.5; crate::audio::NUM_BANDS],
+            peaks: vec![0.6; crate::audio::NUM_BANDS],
+            active: true,
+            status: "Live".to_string(),
+        };
+
+        let z4 = default_4_zone_layout();
+        for &mode in LightMode::ALL {
+            cfg.mode = mode;
+            let frame = engine.render_frame(&cfg, &z4, 1.0, 0.033, None, &audio, &matugen);
+            assert_eq!(frame.len(), 4);
+        }
+
+        let z24 = default_24_zone_layout();
+        for &mode in LightMode::ALL {
+            cfg.mode = mode;
+            let frame = engine.render_frame(&cfg, &z24, 1.0, 0.033, None, &audio, &matugen);
+            assert_eq!(frame.len(), 24);
+        }
+    }
 }
