@@ -7,6 +7,7 @@ mod effects;
 mod hid;
 mod ipc;
 mod matugen;
+mod tray;
 mod tui;
 
 use anyhow::{bail, Context, Result};
@@ -14,17 +15,14 @@ use clap::{Parser, Subcommand};
 use color::Rgb;
 use config::{AudioPalette, CaptureRegion, Config, LightMode};
 use daemon::{ensure_daemon_running, run_daemon};
-use hid::{discover_devices, udev_rule_content, udev_rule_path, KeyboardDevice};
+use hid::{discover_devices, KeyboardDevice};
 use ipc::{send_request, IpcRequest, IpcResponse};
-use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "loq-ambience",
     version,
-    about = "Real-time Aura / Ambilight RGB keyboard controller & OLED Bento TUI for Lenovo LOQ / Legion (auto-detects 24-zone HID LampArray & 4-zone ITE 8295) on Wayland"
+    about = "Real-time Aura / Ambilight RGB keyboard controller & OLED Bento TUI for Lenovo LOQ / Legion (24-zone HID LampArray & 4-zone ITE 8295) on Linux & Windows"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -40,6 +38,9 @@ enum Commands {
         /// Spawn detached in the background instead of staying in the foreground
         #[arg(short, long)]
         detach: bool,
+        /// Disable the Windows system tray icon when running the daemon
+        #[arg(long)]
+        no_tray: bool,
     },
     /// Switch active lighting mode (auto-starts daemon if needed)
     Mode {
@@ -90,11 +91,14 @@ enum Commands {
         /// Audio spectrum palette
         #[arg(long, value_enum)]
         audio_palette: Option<AudioPalette>,
-        /// Persist changes to ~/.config/loq-ambience/config.toml
+        /// Audio sensitivity multiplier (0.4..3.0)
+        #[arg(long)]
+        audio_gain: Option<f32>,
+        /// Persist changes to config.toml
         #[arg(short, long)]
         save: bool,
     },
-    /// Show daemon & hardware status (supports --json for Waybar / Quickshell)
+    /// Show daemon & hardware status (supports --json for Waybar / Quickshell / scripts)
     Status {
         #[arg(long)]
         json: bool,
@@ -103,20 +107,22 @@ enum Commands {
     Stop,
     /// Inspect compatible RGB keyboard HID devices and print zone coordinates
     Probe,
-    /// Reload Matugen wallpaper colors immediately
+    /// Reload Matugen / Windows accent wallpaper colors immediately
     ReloadMatugen,
-    /// Print or install the udev rule granting non-root hidraw access to supported LOQ / Legion RGB keyboards
+    /// Print or install the Linux udev rule granting non-root hidraw access
     InstallUdev {
         /// Actually write the rule via sudo and reload udev
         #[arg(long)]
         apply: bool,
     },
-    /// Install a systemd --user service (~/.config/systemd/user/loq-ambience.service)
+    /// Configure automatic startup at login (systemd / XDG autostart on Linux, Registry Run key on Windows)
     InstallService {
-        /// Enable and start the service immediately via systemctl --user
+        /// Enable and start immediately
         #[arg(long)]
         enable: bool,
     },
+    /// Remove automatic startup configuration
+    UninstallService,
 }
 
 fn main() -> Result<()> {
@@ -125,13 +131,27 @@ fn main() -> Result<()> {
     match cli.command.unwrap_or(Commands::Tui) {
         Commands::Tui => tui::run_tui(),
 
-        Commands::Daemon { detach } => {
+        Commands::Daemon { detach, no_tray } => {
             if detach {
-                ensure_daemon_running()?;
+                if no_tray {
+                    if !ipc::daemon_is_running() {
+                        ipc::spawn_detached_daemon(&["--no-tray"])?;
+                        for _ in 0..60 {
+                            if ipc::daemon_is_running() {
+                                println!("loq-ambience daemon is running in the background.");
+                                return Ok(());
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        bail!("loq-ambience daemon did not become ready within 3 seconds");
+                    }
+                } else {
+                    ensure_daemon_running()?;
+                }
                 println!("loq-ambience daemon is running in the background.");
                 Ok(())
             } else {
-                run_daemon()
+                run_daemon(no_tray)
             }
         }
 
@@ -178,6 +198,7 @@ fn main() -> Result<()> {
             color,
             color2,
             audio_palette,
+            audio_gain,
             save,
         } => {
             ensure_daemon_running()?;
@@ -214,6 +235,9 @@ fn main() -> Result<()> {
             if let Some(p) = audio_palette {
                 cfg.audio_palette = p;
             }
+            if let Some(g) = audio_gain {
+                cfg.audio_gain = g;
+            }
             cfg.clamp();
             match send_request(&IpcRequest::SetConfig { config: cfg, save })? {
                 IpcResponse::Ok { message } => {
@@ -228,7 +252,7 @@ fn main() -> Result<()> {
         Commands::Status { json } => match send_request(&IpcRequest::GetState) {
             Ok(IpcResponse::State { snapshot }) => {
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&snapshot)?);
+                    println!("{}", serde_json::to_string_pretty(&*snapshot)?);
                 } else {
                     println!("LOQ Ambience Daemon (PID {})", snapshot.pid);
                     println!(
@@ -252,7 +276,10 @@ fn main() -> Result<()> {
                         println!("  HID Note  : {err}");
                     }
                     println!("  Zones     : {}", snapshot.lamp_count);
-                    println!("  FPS       : {:.1} (target {})", snapshot.actual_fps, snapshot.config.fps);
+                    println!(
+                        "  FPS       : {:.1} (target {})",
+                        snapshot.actual_fps, snapshot.config.fps
+                    );
                     println!("  Brightness: {:.0}%", snapshot.config.brightness * 100.0);
                     println!("  Capture   : {}", snapshot.capture_status);
                 }
@@ -284,7 +311,7 @@ fn main() -> Result<()> {
         Commands::ReloadMatugen => {
             ensure_daemon_running()?;
             let _ = send_request(&IpcRequest::ReloadMatugen)?;
-            println!("Matugen palette reload triggered.");
+            println!("Wallpaper / accent palette reload triggered.");
             Ok(())
         }
 
@@ -293,6 +320,8 @@ fn main() -> Result<()> {
         Commands::InstallUdev { apply } => cmd_install_udev(apply),
 
         Commands::InstallService { enable } => cmd_install_service(enable),
+
+        Commands::UninstallService => cmd_uninstall_service(),
     }
 }
 
@@ -306,6 +335,12 @@ fn fetch_current_config() -> Result<Config> {
 fn cmd_probe() -> Result<()> {
     let devices = discover_devices();
     if devices.is_empty() {
+        #[cfg(windows)]
+        println!(
+            "No compatible RGB keyboard detected via Windows HID \
+             (checked HID LampArray Usage Page 0x59 and Lenovo ITE 4-Zone 0xFF89/0xCC)."
+        );
+        #[cfg(not(windows))]
         println!(
             "No compatible RGB keyboard detected under /sys/class/hidraw \
              (checked HID LampArray Usage Page 0x59 and Lenovo ITE 4-Zone 0xFF89/0xCC)."
@@ -313,7 +348,10 @@ fn cmd_probe() -> Result<()> {
         return Ok(());
     }
 
-    println!("Discovered {} compatible RGB keyboard device(s):", devices.len());
+    println!(
+        "Discovered {} compatible RGB keyboard device(s):",
+        devices.len()
+    );
     for d in &devices {
         println!(
             "  - {}  VID:PID={:04x}:{:04x}  Protocol=\"{}\"  Name=\"{}\"",
@@ -339,10 +377,7 @@ fn cmd_probe() -> Result<()> {
                 dev.attrs.width_um, dev.attrs.height_um, dev.attrs.depth_um
             );
             println!("  Kind      : {}", dev.attrs.kind);
-            println!(
-                "  MinUpdate : {} us",
-                dev.attrs.min_update_interval_us
-            );
+            println!("  MinUpdate : {} us", dev.attrs.min_update_interval_us);
             println!("  Zones:");
             for (raw, norm) in dev.raw_lamps.iter().zip(dev.normalized_lamps.iter()) {
                 println!(
@@ -365,15 +400,24 @@ fn cmd_probe() -> Result<()> {
         }
         Err(e) => {
             println!("Could not open device for feature queries: {e}");
+            #[cfg(windows)]
+            println!(
+                "\nTip: Disable Windows 11 Dynamic Lighting (Settings -> Personalization -> Dynamic Lighting) \
+                 or close Lenovo Vantage / Legion Toolkit if they hold exclusive control."
+            );
+            #[cfg(not(windows))]
             println!("\nRun `loq-ambience install-udev --apply` to grant non-root hidraw access.");
         }
     }
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn cmd_install_udev(apply: bool) -> Result<()> {
-    let rule = udev_rule_content();
-    let path = udev_rule_path();
+    use std::process::Command;
+
+    let rule = hid::udev_rule_content();
+    let path = hid::udev_rule_path();
 
     if !apply {
         println!("Target file: {}", path.display());
@@ -408,58 +452,146 @@ fn cmd_install_udev(apply: bool) -> Result<()> {
     let _ = Command::new("sudo")
         .args(["udevadm", "trigger", "--action=add", "--subsystem-match=hidraw"])
         .status();
-    let _ = Command::new("sudo")
-        .args(["udevadm", "settle"])
-        .status();
+    let _ = Command::new("sudo").args(["udevadm", "settle"]).status();
 
     println!("udev rule installed and reloaded! Triggering daemon reconnect...");
     let _ = send_request(&IpcRequest::ReconnectHid);
     Ok(())
 }
 
-fn cmd_install_service(enable: bool) -> Result<()> {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    let unit_dir = home.join(".config/systemd/user");
-    fs::create_dir_all(&unit_dir)?;
-    let unit_path = unit_dir.join("loq-ambience.service");
-
-    let bin_path = home.join(".local/bin/loq-ambience");
-    let exe = if bin_path.exists() {
-        bin_path
-    } else {
-        std::env::current_exe().unwrap_or(bin_path)
-    };
-
-    let content = format!(
-        "[Unit]\n\
-         Description=LOQ Ambience — Real-time RGB Keyboard Daemon (HID LampArray / ITE 4-Zone)\n\
-         After=graphical-session.target\n\
-         PartOf=graphical-session.target\n\
-         \n\
-         [Service]\n\
-         Type=simple\n\
-         ExecStart={} daemon\n\
-         Restart=on-failure\n\
-         RestartSec=2\n\
-         \n\
-         [Install]\n\
-         WantedBy=graphical-session.target\n",
-        exe.display()
+#[cfg(not(target_os = "linux"))]
+fn cmd_install_udev(_apply: bool) -> Result<()> {
+    println!(
+        "udev rules are only needed on Linux. On Windows, HID RGB keyboards are accessible \
+         natively without driver changes (disable Windows 11 Dynamic Lighting or close Lenovo Vantage \
+         if another app holds exclusive access)."
     );
+    Ok(())
+}
 
-    fs::write(&unit_path, content)?;
-    println!("Wrote systemd user unit: {}", unit_path.display());
+#[cfg(target_os = "linux")]
+fn cmd_install_service(enable: bool) -> Result<()> {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
 
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let exe = std::env::current_exe().unwrap_or_else(|_| home.join(".local/bin/loq-ambience"));
+
+    // Detect systemd vs non-systemd distros (Void, Alpine, Artix, Gentoo OpenRC, etc.)
+    let has_systemd = Path::new("/run/systemd/system").exists()
+        && Command::new("systemctl")
+            .args(["--user", "--version"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+    if has_systemd {
+        let unit_dir = home.join(".config/systemd/user");
+        fs::create_dir_all(&unit_dir)?;
+        let unit_path = unit_dir.join("loq-ambience.service");
+
+        let content = format!(
+            "[Unit]\n\
+             Description=LOQ Ambience — Real-time RGB Keyboard Daemon (HID LampArray / ITE 4-Zone)\n\
+             After=graphical-session.target\n\
+             PartOf=graphical-session.target\n\
+             \n\
+             [Service]\n\
+             Type=simple\n\
+             ExecStart={} daemon\n\
+             Restart=on-failure\n\
+             RestartSec=2\n\
+             \n\
+             [Install]\n\
+             WantedBy=graphical-session.target\n",
+            exe.display()
+        );
+
+        fs::write(&unit_path, content)?;
+        println!("Wrote systemd user unit: {}", unit_path.display());
+
+        if enable {
+            let _ = Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .status();
+            let _ = Command::new("systemctl")
+                .args(["--user", "enable", "--now", "loq-ambience.service"])
+                .status();
+            println!("Enabled and started loq-ambience.service.");
+        } else {
+            println!("Enable with: systemctl --user enable --now loq-ambience.service");
+        }
+    } else {
+        // Fallback: XDG Autostart desktop entry for non-systemd Linux distros
+        let autostart_dir = home.join(".config/autostart");
+        fs::create_dir_all(&autostart_dir)?;
+        let desktop_path = autostart_dir.join("loq-ambience.desktop");
+
+        let content = format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=LOQ Ambience\n\
+             Comment=Real-time RGB keyboard controller daemon for Lenovo LOQ / Legion\n\
+             Exec={} daemon\n\
+             Terminal=false\n\
+             X-GNOME-Autostart-enabled=true\n",
+            exe.display()
+        );
+
+        fs::write(&desktop_path, content)?;
+        println!("Wrote XDG autostart entry: {}", desktop_path.display());
+        if enable {
+            ensure_daemon_running()?;
+            println!("Started loq-ambience daemon in the background.");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn cmd_install_service(enable: bool) -> Result<()> {
+    tray::set_autostart_enabled(true)?;
+    println!("Registered LOQ Ambience in Windows Startup (HKCU\\...\\Run).");
     if enable {
+        ensure_daemon_running()?;
+        println!("Started loq-ambience daemon and system tray.");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn cmd_uninstall_service() -> Result<()> {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let unit_path = home.join(".config/systemd/user/loq-ambience.service");
+    let desktop_path = home.join(".config/autostart/loq-ambience.desktop");
+
+    if unit_path.exists() {
+        let _ = Command::new("systemctl")
+            .args(["--user", "disable", "--now", "loq-ambience.service"])
+            .status();
+        let _ = fs::remove_file(&unit_path);
         let _ = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
             .status();
-        let _ = Command::new("systemctl")
-            .args(["--user", "enable", "--now", "loq-ambience.service"])
-            .status();
-        println!("Enabled and started loq-ambience.service.");
-    } else {
-        println!("Enable with: systemctl --user enable --now loq-ambience.service");
+        println!("Removed systemd user unit: {}", unit_path.display());
     }
+    if desktop_path.exists() {
+        let _ = fs::remove_file(&desktop_path);
+        println!("Removed XDG autostart entry: {}", desktop_path.display());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn cmd_uninstall_service() -> Result<()> {
+    tray::set_autostart_enabled(false)?;
+    println!("Removed LOQ Ambience from Windows Startup.");
     Ok(())
 }

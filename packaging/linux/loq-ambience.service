@@ -1,0 +1,12 @@
+[Unit]
+Description=LOQ Ambience RGB keyboard daemon
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/loq-ambience daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

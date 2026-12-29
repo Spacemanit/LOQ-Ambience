@@ -1,17 +1,13 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
 cd "$(dirname "$0")"
+case "$*" in
+    ""|--system) ;;
+    *) exec ./packaging/linux/install-tarball.sh "$@" ;;
+esac
 
-echo ":: Building loq-ambience (release)..."
-cargo build --release
-
-echo ":: Installing to ~/.local/bin/loq-ambience..."
-install -Dm755 target/release/loq-ambience "$HOME/.local/bin/loq-ambience"
-
-echo
-echo "Installed loq-ambience -> $HOME/.local/bin/loq-ambience"
-echo "Next steps:"
-echo "  1. Grant non-root hidraw access (one-time): loq-ambience install-udev --apply"
-echo "  2. Launch the Bento TUI:                    loq-ambience"
-echo "  3. Optional autostart service:              loq-ambience install-service --enable"
+echo "Building LOQ Ambience..."
+cargo build --release --locked
+LOQ_INSTALL_BINARY="${CARGO_TARGET_DIR:-target}/release/loq-ambience" \
+    exec ./packaging/linux/install-tarball.sh "$@"

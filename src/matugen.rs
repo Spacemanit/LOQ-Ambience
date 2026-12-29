@@ -4,6 +4,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
+type Palette = (Rgb, Rgb, Rgb, Rgb, Rgb, Vec<(String, Rgb)>);
+
+#[cfg(windows)]
+type DwmSignature = (Option<u32>, Option<[u8; 32]>);
+
 #[derive(Debug, Clone)]
 pub struct MatugenTheme {
     pub source: Rgb,
@@ -15,6 +20,8 @@ pub struct MatugenTheme {
     pub source_file: String,
     last_mtime: Option<SystemTime>,
     last_check: Instant,
+    #[cfg(windows)]
+    last_dwm: Option<DwmSignature>,
 }
 
 impl Default for MatugenTheme {
@@ -28,6 +35,8 @@ impl Default for MatugenTheme {
             swatches: Vec::new(),
             source_file: String::new(),
             last_mtime: None,
+            #[cfg(windows)]
+            last_dwm: None,
             last_check: Instant::now() - std::time::Duration::from_secs(10),
         };
         theme.reload(true);
@@ -37,12 +46,30 @@ impl Default for MatugenTheme {
 
 impl MatugenTheme {
     pub fn candidate_paths() -> Vec<PathBuf> {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        vec![
-            home.join(".config/ml4w/colors/colors.json"),
-            home.join(".cache/wal/colors.json"),
-            home.join(".config/hypr/colors.conf"),
-        ]
+        let mut paths = Vec::new();
+        if let Ok(path) = std::env::var("LOQ_AMBIENCE_COLORS_FILE") {
+            if !path.trim().is_empty() {
+                paths.push(PathBuf::from(path));
+            }
+        }
+        #[cfg(unix)]
+        if let Some(home) = dirs::home_dir() {
+            paths.extend(
+                [
+                    ".config/ml4w/colors/colors.json",
+                    ".config/matugen/colors.json",
+                    ".cache/wal/colors.json",
+                    ".cache/wallust/colors.json",
+                    ".config/hypr/colors.conf",
+                ]
+                .map(|path| home.join(path)),
+            );
+        }
+        #[cfg(windows)]
+        if let Some(config) = dirs::config_dir() {
+            paths.push(config.join("loq-ambience/colors.json"));
+        }
+        paths
     }
 
     pub fn poll_reload(&mut self) -> bool {
@@ -54,34 +81,61 @@ impl MatugenTheme {
     }
 
     pub fn reload(&mut self, force: bool) -> bool {
-        for path in Self::candidate_paths() {
-            let Ok(meta) = fs::metadata(&path) else {
+        let paths = Self::candidate_paths();
+        for path in &paths {
+            let Ok(meta) = fs::metadata(path) else {
                 continue;
             };
             let mtime = meta.modified().ok();
             if !force && self.last_mtime == mtime && self.source_file == path.to_string_lossy() {
                 return false;
             }
-            if let Ok(content) = fs::read_to_string(&path) {
-                let parsed = if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            if let Ok(content) = fs::read_to_string(path) {
+                let parsed = if content.trim_start().starts_with('{') {
                     parse_colors_json(&content)
                 } else {
                     parse_hypr_colors(&content)
                 };
-                if let Some((source, primary, secondary, tertiary, accent, swatches)) = parsed {
-                    self.source = source;
-                    self.primary = primary;
-                    self.secondary = secondary;
-                    self.tertiary = tertiary;
-                    self.accent = accent;
-                    self.swatches = swatches;
+                if let Some(palette) = parsed {
+                    self.apply(palette);
                     self.source_file = path.to_string_lossy().to_string();
                     self.last_mtime = mtime;
                     return true;
                 }
             }
         }
+        #[cfg(windows)]
+        if !paths.iter().any(|path| path.is_file()) {
+            let signature = read_dwm();
+            if !force
+                && self.source_file == "Windows DWM Accent"
+                && self.last_dwm == Some(signature)
+            {
+                return false;
+            }
+            if let Some(palette) = build_windows_dwm_palette(
+                signature.0,
+                signature.1.as_ref().map(|bytes| bytes.as_slice()),
+            ) {
+                self.apply(palette);
+                self.source_file = "Windows DWM Accent".into();
+                self.last_dwm = Some(signature);
+                self.last_mtime = None;
+                return true;
+            }
+        }
         false
+    }
+
+    fn apply(&mut self, palette: Palette) {
+        (
+            self.source,
+            self.primary,
+            self.secondary,
+            self.tertiary,
+            self.accent,
+            self.swatches,
+        ) = palette;
     }
 
     /// Returns a rich 3-stop gradient tuned for RGB LEDs (boosted slightly so pastel Material You colors pop!).
@@ -94,30 +148,46 @@ impl MatugenTheme {
     }
 }
 
-fn parse_colors_json(
-    raw: &str,
-) -> Option<(Rgb, Rgb, Rgb, Rgb, Rgb, Vec<(String, Rgb)>)> {
-    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let obj = val.as_object()?;
+fn hex(text: &str) -> Option<Rgb> {
+    if !text.is_ascii() {
+        return None;
+    }
+    Rgb::from_hex(text)
+}
 
-    // Support both Matugen flat JSON (~/.config/ml4w/colors/colors.json) and pywal nested JSON
-    let mut map: HashMap<String, Rgb> = HashMap::new();
-    for (k, v) in obj {
-        if let Some(s) = v.as_str() {
-            if let Some(rgb) = Rgb::from_hex(s) {
-                map.insert(k.clone(), rgb);
-            }
-        } else if let Some(inner) = v.as_object() {
-            for (ik, iv) in inner {
-                if let Some(s) = iv.as_str() {
-                    if let Some(rgb) = Rgb::from_hex(s) {
-                        map.insert(ik.clone(), rgb);
-                    }
+fn parse_colors_json(raw: &str) -> Option<Palette> {
+    use serde_json::Value;
+    fn color(value: &Value) -> Option<Rgb> {
+        if let Some(text) = value.as_str() {
+            return hex(text);
+        }
+        let variants = value.as_object()?;
+        ["dark", "default", "light"]
+            .iter()
+            .filter_map(|key| variants.get(*key))
+            .chain(variants.values())
+            .find_map(|v| v.as_str().and_then(hex))
+    }
+
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object()?;
+    let mut map = HashMap::new();
+    for (key, value) in obj {
+        if let Some(rgb) = value.as_str().and_then(hex) {
+            map.insert(key.clone(), rgb);
+        }
+        if let Some(inner) = value.as_object() {
+            for (name, variant) in inner {
+                if let Some(rgb) = color(variant) {
+                    map.insert(name.clone(), rgb);
                 }
             }
         }
     }
+    palette_from_map(&map)
+}
 
+fn palette_from_map(map: &HashMap<String, Rgb>) -> Option<Palette> {
     if map.is_empty() {
         return None;
     }
@@ -144,7 +214,8 @@ fn parse_colors_json(
         .copied()
         .unwrap_or(secondary);
     let accent = map
-        .get("error")
+        .get("accent")
+        .or_else(|| map.get("error"))
         .or_else(|| map.get("tertiary_fixed"))
         .or_else(|| map.get("color2"))
         .copied()
@@ -161,47 +232,176 @@ fn parse_colors_json(
     Some((source, primary, secondary, tertiary, accent, swatches))
 }
 
-fn parse_hypr_colors(
-    raw: &str,
-) -> Option<(Rgb, Rgb, Rgb, Rgb, Rgb, Vec<(String, Rgb)>)> {
-    let mut map: HashMap<String, Rgb> = HashMap::new();
+fn parse_hypr_colors(raw: &str) -> Option<Palette> {
+    let mut map = HashMap::new();
     for line in raw.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix('$') {
-            if let Some((key, val)) = rest.split_once('=') {
-                let key = key.trim();
-                let val = val.trim();
-                if let Some(inner) = val
-                    .strip_prefix("rgba(")
-                    .and_then(|s| s.strip_suffix(')'))
-                {
-                    if inner.len() >= 6 {
-                        if let Some(rgb) = Rgb::from_hex(&inner[..6]) {
-                            map.insert(key.to_string(), rgb);
-                        }
-                    }
-                }
-            }
+        let Some((key, val)) = line
+            .trim()
+            .strip_prefix('$')
+            .and_then(|s| s.split_once('='))
+        else {
+            continue;
+        };
+        let val = val.trim();
+        let rgb = val
+            .strip_prefix("rgba(")
+            .or_else(|| val.strip_prefix("rgb("))
+            .and_then(|s| s.strip_suffix(')'))
+            .and_then(|s| s.get(..6))
+            .and_then(hex);
+        if let Some(rgb) = rgb {
+            map.insert(key.trim().to_string(), rgb);
         }
     }
+    map.get("primary")?;
+    palette_from_map(&map)
+}
 
-    let primary = map.get("primary").copied()?;
-    let source = map
-        .get("source_color")
-        .or_else(|| map.get("primary_container"))
-        .copied()
-        .unwrap_or(primary);
-    let secondary = map.get("secondary").copied().unwrap_or(primary);
-    let tertiary = map.get("tertiary").copied().unwrap_or(secondary);
-    let accent = map.get("error").copied().unwrap_or(tertiary);
+#[cfg(windows)]
+fn read_dwm() -> DwmSignature {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, REG_ROUTINE_FLAGS, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
+    };
 
+    fn read<const N: usize>(
+        key: PCWSTR,
+        name: PCWSTR,
+        flags: REG_ROUTINE_FLAGS,
+    ) -> Option<[u8; N]> {
+        let mut bytes = [0; N];
+        let mut size = N as u32;
+        // SAFETY: All names are static wide strings and size bounds the writable buffer.
+        let result = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key,
+                name,
+                flags,
+                None,
+                Some(bytes.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        (result.is_ok() && size == N as u32).then_some(bytes)
+    }
+
+    let dwm = w!("Software\\Microsoft\\Windows\\DWM");
+    let accent = read(dwm, w!("AccentColor"), RRF_RT_REG_DWORD)
+        .map(u32::from_le_bytes)
+        .or_else(|| {
+            let [b, g, r, a] = read(dwm, w!("ColorizationColor"), RRF_RT_REG_DWORD)?;
+            Some(u32::from_le_bytes([r, g, b, a]))
+        });
+    let palette = read(
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent"),
+        w!("AccentPalette"),
+        RRF_RT_REG_BINARY,
+    );
+    (accent, palette)
+}
+
+#[cfg(any(windows, test))]
+fn build_windows_dwm_palette(
+    accent_abgr: Option<u32>,
+    palette_bytes: Option<&[u8]>,
+) -> Option<Palette> {
+    let shade = |index: usize| {
+        let bytes = palette_bytes.filter(|p| p.len() == 32)?;
+        let i = index * 4;
+        Some(Rgb::new(bytes[i], bytes[i + 1], bytes[i + 2]))
+    };
+    let source = accent_abgr
+        .map(|value| {
+            let [r, g, b, _] = value.to_le_bytes();
+            Rgb::new(r, g, b)
+        })
+        .or_else(|| shade(3))?;
+    let (h, s, v) = source.to_hsv();
+    let light = shade(1).unwrap_or_else(|| Rgb::from_hsv(h, s * 0.55, 1.0));
+    let vivid = shade(3).unwrap_or_else(|| Rgb::from_hsv(h, s.max(0.75), 1.0));
+    let deep = shade(5).unwrap_or_else(|| Rgb::from_hsv(h - 25.0, s.max(0.8), v.max(0.65) * 0.8));
+    let shift = Rgb::from_hsv(h + 45.0, s.max(0.65), 1.0);
     let swatches = vec![
-        ("source".to_string(), source),
-        ("primary".to_string(), primary),
-        ("secondary".to_string(), secondary),
-        ("tertiary".to_string(), tertiary),
-        ("accent".to_string(), accent),
+        ("accent".into(), source),
+        ("light".into(), light),
+        ("vivid".into(), vivid),
+        ("deep".into(), deep),
+        ("shift".into(), shift),
     ];
+    Some((source, light, vivid, deep, shift, swatches))
+}
 
-    Some((source, primary, secondary, tertiary, accent, swatches))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_json() {
+        let (source, primary, secondary, ..) =
+            parse_colors_json(r##"{"primary":"#b4c5ff","secondary":"#c1c5dd"}"##).unwrap();
+        assert_eq!(source, primary);
+        assert_eq!(primary, Rgb::new(180, 197, 255));
+        assert_eq!(secondary, Rgb::new(193, 197, 221));
+    }
+
+    #[test]
+    fn pywal_colors() {
+        let (source, primary, secondary, tertiary, accent, _) = parse_colors_json(r##"{"colors":{"color1":"#010101","color4":"#040404","color6":"#060606","color5":"#050505","color2":"#020202"}}"##).unwrap();
+        assert_eq!(
+            [source, primary, secondary, tertiary, accent],
+            [1, 4, 6, 5, 2].map(|n| Rgb::new(n, n, n))
+        );
+    }
+
+    #[test]
+    fn matugen_prefers_dark_then_default_then_light_then_other() {
+        let (_, primary, secondary, tertiary, accent, _) = parse_colors_json(
+            r##"{"colors":{
+            "primary":{"dark":"#010101","default":"#ffffff","light":"#eeeeee"},
+            "secondary":{"dark":"bad","default":"#020202","light":"#ffffff"},
+            "tertiary":{"light":"#030303","custom":"#ffffff"},
+            "error":{"custom":"#040404"}
+        }}"##,
+        )
+        .unwrap();
+        assert_eq!(
+            [primary, secondary, tertiary, accent],
+            [1, 2, 3, 4].map(|n| Rgb::new(n, n, n))
+        );
+    }
+
+    #[test]
+    fn hyprland_colors() {
+        let (source, primary, ..) =
+            parse_hypr_colors("$primary = rgba(b4c5ffff)\n$source_color = rgb(123456)").unwrap();
+        assert_eq!(source, Rgb::new(18, 52, 86));
+        assert_eq!(primary, Rgb::new(180, 197, 255));
+    }
+
+    #[test]
+    fn dwm_uses_rgb_palette_entries() {
+        let bytes: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let (source, light, vivid, deep, _, swatches) =
+            build_windows_dwm_palette(Some(0xff332211), Some(&bytes)).unwrap();
+        assert_eq!(source, Rgb::new(17, 34, 51));
+        assert_eq!(light, Rgb::new(4, 5, 6));
+        assert_eq!(vivid, Rgb::new(12, 13, 14));
+        assert_eq!(deep, Rgb::new(20, 21, 22));
+        assert_eq!(swatches.len(), 5);
+        assert_eq!(
+            build_windows_dwm_palette(None, Some(&bytes)).unwrap().0,
+            vivid
+        );
+    }
+
+    #[test]
+    fn dwm_accent_alone_generates_shades() {
+        let (source, light, _, deep, shift, _) =
+            build_windows_dwm_palette(Some(0xffcc6600), None).unwrap();
+        assert_eq!(source, Rgb::new(0, 102, 204));
+        assert_ne!(light, deep);
+        assert_ne!(source, shift);
+        assert!(build_windows_dwm_palette(None, Some(&[0; 4])).is_none());
+    }
 }

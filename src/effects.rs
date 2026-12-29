@@ -158,13 +158,8 @@ impl EffectsEngine {
                 s[2].round().clamp(0.0, 255.0) as u8,
             );
 
-            // Apply brightness + gamma (slightly gentler gamma for non-ambient modes)
-            let gamma = if cfg.mode == LightMode::Ambient {
-                cfg.gamma
-            } else {
-                1.35
-            };
-            out.push(smoothed_rgb.apply_brightness_and_gamma(cfg.brightness, gamma));
+            // Apply brightness + user-configured LED gamma consistently across all modes
+            out.push(smoothed_rgb.apply_brightness_and_gamma(cfg.brightness, cfg.gamma));
         }
 
         out
@@ -240,14 +235,13 @@ fn render_audio_frame(
                 let mut b_max = 0.0_f32;
                 let mut b_sum = 0.0_f32;
                 let mut p_max = 0.0_f32;
-                for i in start..end {
-                    let b = audio.bars[i];
+                for (&b, &p) in audio.bars[start..end].iter().zip(&audio.peaks[start..end]) {
                     b_sum += b;
                     if b > b_max {
                         b_max = b;
                     }
-                    if audio.peaks[i] > p_max {
-                        p_max = audio.peaks[i];
+                    if p > p_max {
+                        p_max = p;
                     }
                 }
                 let b_avg = b_sum / (end - start) as f32;
@@ -312,5 +306,29 @@ mod tests {
             let frame = engine.render_frame(&cfg, &z24, 1.0, 0.033, None, &audio, &matugen);
             assert_eq!(frame.len(), 24);
         }
+    }
+
+    #[test]
+    fn gamma_applies_outside_ambient_mode() {
+        let z4 = default_4_zone_layout();
+        let matugen = MatugenTheme::default();
+        let audio = AudioState::default();
+
+        let mut cfg_low_gamma = Config {
+            mode: LightMode::Static,
+            primary_color: Rgb::new(128, 128, 128),
+            brightness: 1.0,
+            smoothing: 0.0,
+            gamma: 1.0,
+            ..Config::default()
+        };
+        let mut e1 = EffectsEngine::new(4);
+        let f1 = e1.render_frame(&cfg_low_gamma, &z4, 0.0, 0.033, None, &audio, &matugen);
+
+        cfg_low_gamma.gamma = 2.4;
+        let mut e2 = EffectsEngine::new(4);
+        let f2 = e2.render_frame(&cfg_low_gamma, &z4, 0.0, 0.033, None, &audio, &matugen);
+
+        assert!(f2[0].r < f1[0].r);
     }
 }

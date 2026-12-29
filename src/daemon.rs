@@ -1,19 +1,15 @@
 use crate::audio::AudioAnalyzer;
 use crate::capture::ScreenCapturer;
 use crate::color::Rgb;
-use crate::config::{socket_path, Config, DaemonSnapshot, LampPos, LightMode, LogEntry};
+use crate::config::{Config, DaemonSnapshot, LampPos, LightMode, LogEntry};
 use crate::effects::EffectsEngine;
 use crate::hid::{default_preview_layout, KeyboardDevice};
-use crate::ipc::{daemon_is_running, IpcRequest, IpcResponse};
+use crate::ipc::{daemon_is_running, spawn_detached_daemon, IpcRequest, IpcResponse, IpcServer};
 use crate::matugen::MatugenTheme;
-use anyhow::{Context, Result};
+use crate::tray::{TrayAction, TrayHandle, TraySnapshot};
+use anyhow::{bail, Result};
 use chrono::Local;
 use std::collections::VecDeque;
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -23,6 +19,7 @@ use std::time::{Duration, Instant};
 
 struct SharedState {
     config: Config,
+    last_non_off_mode: LightMode,
     hid_connected: bool,
     hid_device_name: String,
     hid_protocol: String,
@@ -38,6 +35,7 @@ struct SharedState {
     audio_peaks: Vec<f32>,
     audio_active: bool,
     matugen_colors: Vec<(String, Rgb)>,
+    matugen_source: String,
     logs: VecDeque<LogEntry>,
     reconnect_requested: bool,
     matugen_reload_requested: bool,
@@ -48,8 +46,14 @@ impl SharedState {
     fn new(config: Config) -> Self {
         let (lamps, preview_name) = default_preview_layout();
         let n = lamps.len();
+        let last_non_off_mode = if matches!(config.mode, LightMode::Off | LightMode::Hardware) {
+            LightMode::Ambient
+        } else {
+            config.mode
+        };
         Self {
             config,
+            last_non_off_mode,
             hid_connected: false,
             hid_device_name: preview_name,
             hid_protocol: "Virtual".to_string(),
@@ -65,6 +69,7 @@ impl SharedState {
             audio_peaks: vec![0.0; crate::audio::NUM_BANDS],
             audio_active: false,
             matugen_colors: Vec::new(),
+            matugen_source: String::new(),
             logs: VecDeque::with_capacity(48),
             reconnect_requested: false,
             matugen_reload_requested: false,
@@ -86,6 +91,7 @@ impl SharedState {
 
     fn snapshot(&self, started: Instant) -> DaemonSnapshot {
         DaemonSnapshot {
+            running: true,
             pid: std::process::id(),
             uptime_secs: started.elapsed().as_secs(),
             config: self.config.clone(),
@@ -105,60 +111,34 @@ impl SharedState {
             audio_peaks: self.audio_peaks.clone(),
             audio_active: self.audio_active,
             matugen_colors: self.matugen_colors.clone(),
+            matugen_source: self.matugen_source.clone(),
             logs: self.logs.iter().cloned().collect(),
         }
     }
 }
 
-/// Spawns `loq-ambience daemon` fully detached in its own session (no controlling TTY)
-/// so closing the terminal window never sends SIGHUP to kill the background daemon.
+/// Spawns `loq-ambience daemon` fully detached in the background and verifies IPC readiness.
 pub fn ensure_daemon_running() -> Result<()> {
     if daemon_is_running() {
         return Ok(());
     }
-    let exe = std::env::current_exe().context("failed to determine current executable path")?;
-    let mut cmd = Command::new(exe);
-    cmd.arg("daemon")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
 
-    // SAFETY: setsid() and signal(SIGHUP, SIG_IGN) are async-signal-safe POSIX calls.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            libc::signal(libc::SIGHUP, libc::SIG_IGN);
-            Ok(())
-        });
-    }
+    spawn_detached_daemon(&[])?;
 
-    cmd.spawn()
-        .context("failed to spawn background loq-ambience daemon")?;
-
-    // Wait up to 2 seconds for socket readiness
-    for _ in 0..40 {
+    // Wait up to 3 seconds for IPC endpoint readiness
+    for _ in 0..60 {
         if daemon_is_running() {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(50));
     }
-    Ok(())
+
+    bail!("loq-ambience daemon did not become ready within 3 seconds")
 }
 
-pub fn run_daemon() -> Result<()> {
-    if daemon_is_running() {
-        anyhow::bail!("loq-ambience daemon is already running");
-    }
-
-    let sock = socket_path();
-    if sock.exists() {
-        let _ = fs::remove_file(&sock);
-    }
-    let listener =
-        UnixListener::bind(&sock).with_context(|| format!("Failed to bind {}", sock.display()))?;
-    listener
-        .set_nonblocking(true)
-        .context("Failed to set socket nonblocking")?;
+pub fn run_daemon(no_tray: bool) -> Result<()> {
+    // Acquire exclusive instance lock and bind IPC endpoint first (prevents startup races)
+    let server = IpcServer::bind()?;
 
     let running = Arc::new(AtomicBool::new(true));
     {
@@ -168,6 +148,7 @@ pub fn run_daemon() -> Result<()> {
         });
         // Ignore SIGHUP so closing the launching terminal window never kills the daemon
         // (ctrlc with `termination` hooks SIGHUP too, so override it after set_handler).
+        #[cfg(target_os = "linux")]
         unsafe {
             libc::signal(libc::SIGHUP, libc::SIG_IGN);
         }
@@ -182,24 +163,77 @@ pub fn run_daemon() -> Result<()> {
         st.push_log("INFO", "loq-ambience daemon started");
     }
 
-    // Spawn IPC listener thread
+    // Spawn IPC server thread
     let ipc_running = running.clone();
+    let ipc_req_running = running.clone();
     let ipc_shared = shared.clone();
     let ipc_handle = thread::spawn(move || {
-        while ipc_running.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    handle_client(stream, &ipc_shared, &ipc_running, started);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(12));
-                }
-                Err(_) => {
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-        }
+        server.serve(ipc_running, move |req| {
+            handle_ipc_request(req, &ipc_shared, &ipc_req_running, started)
+        });
     });
+
+    // Optional Windows system tray icon (no-op on Linux)
+    let tray_handle = if !no_tray {
+        let tray_state_ref = shared.clone();
+        let tray_action_ref = shared.clone();
+        let tray_running = running.clone();
+        TrayHandle::start(
+            running.clone(),
+            move || {
+                let st = tray_state_ref.lock().unwrap();
+                TraySnapshot {
+                    mode: st.config.mode,
+                    brightness: st.config.brightness,
+                    hid_connected: st.hid_connected,
+                    device_name: st.hid_device_name.clone(),
+                }
+            },
+            move |action| {
+                let mut st = tray_action_ref.lock().unwrap();
+                match action {
+                    TrayAction::SetMode(mode) => {
+                        if !matches!(mode, LightMode::Off | LightMode::Hardware) {
+                            st.last_non_off_mode = mode;
+                        }
+                        st.config.mode = mode;
+                        st.config_dirty = true;
+                        st.push_log("INFO", format!("Tray -> Mode {}", mode.label()));
+                    }
+                    TrayAction::SetBrightness(br) => {
+                        st.config.brightness = br.clamp(0.0, 1.0);
+                        st.config_dirty = true;
+                        let pct = st.config.brightness * 100.0;
+                        st.push_log("INFO", format!("Tray -> Brightness {pct:.0}%"));
+                    }
+                    TrayAction::ToggleLeds => {
+                        if st.config.mode == LightMode::Off {
+                            let restore = st.last_non_off_mode;
+                            st.config.mode = restore;
+                        } else {
+                            if st.config.mode != LightMode::Hardware {
+                                st.last_non_off_mode = st.config.mode;
+                            }
+                            st.config.mode = LightMode::Off;
+                        }
+                        st.config_dirty = true;
+                        let lbl = st.config.mode.label();
+                        st.push_log("INFO", format!("Tray -> Mode {lbl}"));
+                    }
+                    TrayAction::ReconnectHid => {
+                        st.reconnect_requested = true;
+                        st.push_log("INFO", "Tray -> Retrying HID keyboard connection...");
+                    }
+                    TrayAction::Quit => {
+                        st.push_log("INFO", "Tray -> Shutdown requested");
+                        tray_running.store(false, Ordering::SeqCst);
+                    }
+                }
+            },
+        )
+    } else {
+        None
+    };
 
     // Hardware + capture + audio + matugen + effects state (owned on main loop thread)
     let mut hid: Option<KeyboardDevice> = None;
@@ -214,8 +248,9 @@ pub fn run_daemon() -> Result<()> {
     {
         let mut st = shared.lock().unwrap();
         st.matugen_colors = matugen.swatches.clone();
+        st.matugen_source = matugen.source_file.clone();
         if !matugen.source_file.is_empty() {
-            st.push_log("OK", format!("Loaded Matugen palette ({})", matugen.source_file));
+            st.push_log("OK", format!("Loaded palette ({})", matugen.source_file));
         }
     }
 
@@ -224,6 +259,7 @@ pub fn run_daemon() -> Result<()> {
     let mut fps_frames = 0u32;
     let mut last_fps_tick = Instant::now();
     let mut last_sent_colors: Vec<Rgb> = Vec::new();
+    let mut last_audio_status = String::new();
     let mut in_hardware_mode = false;
 
     while running.load(Ordering::Relaxed) {
@@ -267,7 +303,7 @@ pub fn run_daemon() -> Result<()> {
                         st.hid_error = None;
                         st.lamps = lamps;
                         st.zone_colors.resize(count, Rgb::BLACK);
-                        st.push_log("OK", format!("{proto} online: {count} zones @ {path}"));
+                        st.push_log("OK", format!("{proto} online: {count} zones"));
                     }
                     engine.resize(count);
                     last_sent_colors.clear();
@@ -294,7 +330,7 @@ pub fn run_daemon() -> Result<()> {
                 shared
                     .lock()
                     .unwrap()
-                    .push_log("INFO", "Audio spectrum capture started (parec)");
+                    .push_log("INFO", "Audio spectrum capture started");
             }
         } else if audio.is_running() {
             audio.stop();
@@ -304,7 +340,7 @@ pub fn run_daemon() -> Result<()> {
                 .push_log("INFO", "Audio spectrum capture stopped");
         }
 
-        // 3. Matugen theme polling
+        // 3. Matugen / Windows Accent theme polling
         if matugen_req || matugen.poll_reload() {
             let reloaded = if matugen_req {
                 matugen.reload(true)
@@ -314,32 +350,42 @@ pub fn run_daemon() -> Result<()> {
             if reloaded {
                 let mut st = shared.lock().unwrap();
                 st.matugen_colors = matugen.swatches.clone();
-                st.push_log("OK", "Synced Matugen wallpaper palette");
+                st.matugen_source = matugen.source_file.clone();
+                let label = if matugen.source_file.is_empty() {
+                    "palette"
+                } else {
+                    matugen.source_file.as_str()
+                };
+                st.push_log("OK", format!("Synced {label}"));
             }
         }
 
         // 4. Current lamp coordinates
         let lamps = { shared.lock().unwrap().lamps.clone() };
 
-        // 5. Lazily manage Wayland wlr-screencopy capturer
+        // 5. Lazily manage Screen Aura capturer
         let mut ambient_raw: Option<Vec<Rgb>> = None;
         if cfg.mode == LightMode::Ambient {
             if capturer.is_none() && last_cap_try.elapsed() >= Duration::from_secs(2) {
                 last_cap_try = Instant::now();
                 match ScreenCapturer::connect() {
                     Ok(c) => {
+                        let backend = c.backend_name();
                         let mut st = shared.lock().unwrap();
                         st.capture_ok = true;
-                        st.capture_status = "Wayland wlr-screencopy".to_string();
-                        st.push_log("OK", "Connected Wayland wlr-screencopy");
+                        st.capture_status = backend.to_string();
+                        st.push_log("OK", format!("Connected {backend}"));
                         capturer = Some(c);
                     }
                     Err(e) => {
                         let msg = e.to_string();
                         let mut st = shared.lock().unwrap();
+                        let changed = st.capture_status != msg;
                         st.capture_ok = false;
                         st.capture_status = msg.clone();
-                        st.push_log("WARN", format!("Screen capture: {msg}"));
+                        if changed {
+                            st.push_log("WARN", format!("Screen capture: {msg}"));
+                        }
                     }
                 }
             }
@@ -348,18 +394,22 @@ pub fn run_daemon() -> Result<()> {
                 match cap.capture_zones(&lamps, cfg.region) {
                     Ok(sample) => {
                         ambient_raw = Some(sample.zone_colors);
+                        let backend = cap.backend_name();
                         let mut st = shared.lock().unwrap();
                         st.capture_ok = true;
-                        st.capture_status = format!("Live ({})", cfg.region.label());
+                        st.capture_status = format!("{backend} ({})", cfg.region.label());
                         st.screen_strip = sample.screen_strip;
                     }
                     Err(e) => {
                         let msg = e.to_string();
                         capturer = None;
                         let mut st = shared.lock().unwrap();
+                        let changed = st.capture_status != msg;
                         st.capture_ok = false;
                         st.capture_status = msg.clone();
-                        st.push_log("WARN", format!("Screencopy reset: {msg}"));
+                        if changed {
+                            st.push_log("WARN", format!("Capture reset: {msg}"));
+                        }
                     }
                 }
             }
@@ -372,8 +422,23 @@ pub fn run_daemon() -> Result<()> {
 
         // 6. Audio snapshot
         let audio_state = if cfg.mode == LightMode::Audio {
-            audio.snapshot()
+            let snap = audio.snapshot();
+            if snap.status != last_audio_status && !snap.status.is_empty() && snap.status != "Idle"
+            {
+                let level = if snap.status.starts_with("Live") {
+                    "OK"
+                } else {
+                    "WARN"
+                };
+                shared
+                    .lock()
+                    .unwrap()
+                    .push_log(level, format!("Audio: {}", snap.status));
+                last_audio_status = snap.status.clone();
+            }
+            snap
         } else {
+            last_audio_status.clear();
             Default::default()
         };
 
@@ -476,44 +541,38 @@ pub fn run_daemon() -> Result<()> {
         }
     }
 
-    // Graceful shutdown: restore firmware lighting & remove socket
+    // Graceful shutdown: stop tray, stop audio, restore firmware lighting, join IPC thread
+    if let Some(tray) = tray_handle {
+        tray.stop();
+    }
     audio.stop();
     if let Some(mut dev) = hid {
         let _ = dev.set_autonomous(true);
     }
     let _ = ipc_handle.join();
-    let _ = fs::remove_file(&sock);
     Ok(())
 }
 
-fn handle_client(
-    mut stream: UnixStream,
+fn handle_ipc_request(
+    req: IpcRequest,
     shared: &Arc<Mutex<SharedState>>,
     running: &Arc<AtomicBool>,
     started: Instant,
-) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-
-    let mut line = String::new();
-    {
-        let mut reader = BufReader::new(&stream);
-        if reader.read_line(&mut line).is_err() || line.is_empty() {
-            return;
-        }
-    }
-
-    let response = match serde_json::from_str::<IpcRequest>(&line) {
-        Ok(IpcRequest::GetState) => {
+) -> IpcResponse {
+    match req {
+        IpcRequest::GetState => {
             let st = shared.lock().unwrap();
             IpcResponse::State {
-                snapshot: st.snapshot(started),
+                snapshot: Box::new(st.snapshot(started)),
             }
         }
-        Ok(IpcRequest::SetConfig { mut config, save }) => {
+        IpcRequest::SetConfig { mut config, save } => {
             config.clamp();
             let mut st = shared.lock().unwrap();
             let mode_changed = st.config.mode != config.mode;
+            if !matches!(config.mode, LightMode::Off | LightMode::Hardware) {
+                st.last_non_off_mode = config.mode;
+            }
             st.config = config.clone();
             st.config_dirty = true;
             if mode_changed {
@@ -530,8 +589,11 @@ fn handle_client(
                 message: "Config updated".to_string(),
             }
         }
-        Ok(IpcRequest::SetMode { mode, save }) => {
+        IpcRequest::SetMode { mode, save } => {
             let mut st = shared.lock().unwrap();
+            if !matches!(mode, LightMode::Off | LightMode::Hardware) {
+                st.last_non_off_mode = mode;
+            }
             st.config.mode = mode;
             st.config_dirty = true;
             st.push_log("INFO", format!("Mode -> {}", mode.label()));
@@ -542,7 +604,7 @@ fn handle_client(
                 message: format!("Mode set to {}", mode.label()),
             }
         }
-        Ok(IpcRequest::SaveConfig) => {
+        IpcRequest::SaveConfig => {
             let mut st = shared.lock().unwrap();
             match st.config.save() {
                 Ok(()) => {
@@ -556,14 +618,14 @@ fn handle_client(
                 },
             }
         }
-        Ok(IpcRequest::ReloadMatugen) => {
+        IpcRequest::ReloadMatugen => {
             let mut st = shared.lock().unwrap();
             st.matugen_reload_requested = true;
             IpcResponse::Ok {
-                message: "Matugen reload scheduled".to_string(),
+                message: "Palette reload scheduled".to_string(),
             }
         }
-        Ok(IpcRequest::ReconnectHid) => {
+        IpcRequest::ReconnectHid => {
             let mut st = shared.lock().unwrap();
             st.reconnect_requested = true;
             st.push_log("INFO", "Retrying HID keyboard connection...");
@@ -571,7 +633,7 @@ fn handle_client(
                 message: "HID reconnect scheduled".to_string(),
             }
         }
-        Ok(IpcRequest::Stop) => {
+        IpcRequest::Stop => {
             {
                 let mut st = shared.lock().unwrap();
                 st.push_log("INFO", "Shutdown requested");
@@ -581,14 +643,5 @@ fn handle_client(
                 message: "Daemon stopping".to_string(),
             }
         }
-        Err(e) => IpcResponse::Error {
-            message: format!("Invalid IPC request: {e}"),
-        },
-    };
-
-    if let Ok(mut out) = serde_json::to_string(&response) {
-        out.push('\n');
-        let _ = stream.write_all(out.as_bytes());
-        let _ = stream.flush();
     }
 }

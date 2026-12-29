@@ -1,9 +1,21 @@
 use crate::color::Rgb;
 use crate::config::LampPos;
-use anyhow::{anyhow, bail, Context, Result};
-use std::fs::{self, File, OpenOptions};
-use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
+use anyhow::{anyhow, bail, Result};
+use std::path::PathBuf;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "linux")]
+pub use linux::{udev_rule_content, udev_rule_path};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as platform;
+
+use platform::HidBackend;
 
 /// Lenovo LOQ / Legion ITE Tech USB Vendor ID
 pub const LOQ_VID: u16 = 0x048d;
@@ -41,19 +53,6 @@ const ITE_4ZONE_EFFECT_STATIC: u8 = 0x01;
 const ITE_4ZONE_SPEED_DEFAULT: u8 = 0x01;
 const ITE_4ZONE_BRIGHTNESS_HIGH: u8 = 0x02;
 const ITE_4ZONE_REPORT_LEN: usize = 33;
-
-const fn hid_ioc_rw(nr: u8, size: usize) -> libc::Ioctl {
-    (((3u64) << 30) | (((size as u64) & 0x3fff) << 16) | ((b'H' as u64) << 8) | (nr as u64))
-        as libc::Ioctl
-}
-
-const fn hidiocsfeature(len: usize) -> libc::Ioctl {
-    hid_ioc_rw(0x06, len)
-}
-
-const fn hidiocgfeature(len: usize) -> libc::Ioctl {
-    hid_ioc_rw(0x07, len)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceProtocol {
@@ -107,7 +106,7 @@ pub struct ArrayAttributes {
 }
 
 pub struct KeyboardDevice {
-    file: File,
+    backend: HidBackend,
     pub info: DiscoveredDevice,
     pub attrs: ArrayAttributes,
     pub raw_lamps: Vec<LampInfo>,
@@ -146,8 +145,7 @@ pub fn default_4_zone_layout() -> Vec<LampPos> {
         .collect()
 }
 
-/// Pick the best Virtual Preview layout by checking /sys/class/hidraw descriptors
-/// (works even before udev permissions are granted to /dev/hidraw*).
+/// Select a preview without requesting write access to the keyboard.
 pub fn default_preview_layout() -> (Vec<LampPos>, String) {
     if let Some(dev) = discover_devices().first() {
         match dev.protocol {
@@ -172,73 +170,42 @@ pub fn default_preview_layout() -> (Vec<LampPos>, String) {
 }
 
 /// Inspect a raw HID report descriptor to detect supported RGB keyboard protocols.
-pub fn detect_protocol_from_descriptor(vid: u16, desc: &[u8]) -> Option<DeviceProtocol> {
-    // 1. Standard USB HID LampArray: Usage Page 0x59 (Lighting and Illumination)
-    // Short item: Global Usage Page (1-byte) = 0x05, 0x59
-    if desc.windows(2).any(|w| w == [0x05, 0x59]) {
-        return Some(DeviceProtocol::LampArray);
-    }
+#[cfg_attr(windows, allow(dead_code))]
+pub fn detect_protocol_from_descriptor(vid: u16, mut desc: &[u8]) -> Option<DeviceProtocol> {
+    let mut has_ite_vendor_page = false;
+    let mut has_rgb_report_id = false;
+    while let Some((&prefix, rest)) = desc.split_first() {
+        if prefix == 0xfe {
+            let [size, _tag, data @ ..] = rest else { break };
+            let Some(next) = data.get(*size as usize..) else {
+                break;
+            };
+            desc = next;
+            continue;
+        }
 
-    // 2. Lenovo ITE 8295 4-Zone RGB:
-    // Vendor ID 0x048d, Usage Page 0xFF89 (0x06, 0x89, 0xFF) + Feature Report ID 0xCC (0x85, 0xCC)
-    if vid == LOQ_VID {
-        let has_ite_vendor_page = desc.windows(3).any(|w| w == [0x06, 0x89, 0xff]);
-        let has_rgb_report_id = desc.windows(2).any(|w| w == [0x85, ITE_4ZONE_REPORT_ID]);
-        if has_ite_vendor_page && has_rgb_report_id {
-            return Some(DeviceProtocol::Ite4Zone);
+        let len = [0, 1, 2, 4][(prefix & 3) as usize];
+        let Some((payload, next)) = rest.split_at_checked(len) else {
+            break;
+        };
+        desc = next;
+        if (prefix >> 2) & 3 != 1 {
+            continue; // Only global items can set Usage Page or Report ID.
+        }
+        let mut bytes = [0; 4];
+        bytes[..len].copy_from_slice(payload);
+        match (prefix >> 4, u32::from_le_bytes(bytes)) {
+            (0, 0x59) => return Some(DeviceProtocol::LampArray),
+            (0, 0xff89) => has_ite_vendor_page = true,
+            (8, id) if id == u32::from(ITE_4ZONE_REPORT_ID) => has_rgb_report_id = true,
+            _ => {}
         }
     }
-
-    None
+    (vid == LOQ_VID && has_ite_vendor_page && has_rgb_report_id).then_some(DeviceProtocol::Ite4Zone)
 }
 
-/// Discover all compatible Lenovo RGB / HID LampArray hidraw devices under /sys/class/hidraw.
 pub fn discover_devices() -> Vec<DiscoveredDevice> {
-    let mut found = Vec::new();
-    let Ok(entries) = fs::read_dir("/sys/class/hidraw") else {
-        return found;
-    };
-
-    for entry in entries.flatten() {
-        let hidraw_name = entry.file_name();
-        let sys_dev = entry.path().join("device");
-        let desc_path = sys_dev.join("report_descriptor");
-        let Ok(desc) = fs::read(&desc_path) else {
-            continue;
-        };
-
-        let uevent = fs::read_to_string(sys_dev.join("uevent")).unwrap_or_default();
-        let mut name = String::from("HID RGB Keyboard");
-        let mut vid = 0u16;
-        let mut pid = 0u16;
-
-        for line in uevent.lines() {
-            if let Some(val) = line.strip_prefix("HID_NAME=") {
-                name = val.trim().to_string();
-            } else if let Some(val) = line.strip_prefix("HID_ID=") {
-                // Format: 0003:0000048D:0000C693
-                let parts: Vec<&str> = val.split(':').collect();
-                if parts.len() == 3 {
-                    vid = u16::from_str_radix(parts[1].trim_start_matches('0'), 16).unwrap_or(0);
-                    pid = u16::from_str_radix(parts[2].trim_start_matches('0'), 16).unwrap_or(0);
-                }
-            }
-        }
-
-        let Some(protocol) = detect_protocol_from_descriptor(vid, &desc) else {
-            continue;
-        };
-
-        let hidraw_path = PathBuf::from("/dev").join(hidraw_name);
-        found.push(DiscoveredDevice {
-            hidraw_path,
-            name,
-            vid,
-            pid,
-            protocol,
-        });
-    }
-
+    let mut found = platform::enumerate();
     // Prioritize known Lenovo LOQ/Legion controllers so built-in laptop keyboards win
     // over external HID peripherals if multiple devices are attached.
     found.sort_by_key(|d| match d.protocol {
@@ -284,12 +251,30 @@ pub fn build_ite_4zone_report(colors: &[Rgb]) -> [u8; ITE_4ZONE_REPORT_LEN] {
     buf
 }
 
+fn scale_channel(val: u8, levels: u8) -> u8 {
+    match levels {
+        0 | 255 => val,
+        _ => ((val as u16 * levels as u16 + 127) / 255) as u8,
+    }
+}
+
+fn lamp_rgb(color: Rgb, lamp: Option<&LampInfo>) -> [u8; 3] {
+    match lamp {
+        Some(l) => [
+            scale_channel(color.r, l.red_levels),
+            scale_channel(color.g, l.green_levels),
+            scale_channel(color.b, l.blue_levels),
+        ],
+        None => [color.r, color.g, color.b],
+    }
+}
+
 impl KeyboardDevice {
     pub fn open_auto() -> Result<Self> {
         let devices = discover_devices();
         if devices.is_empty() {
             bail!(
-                "No compatible RGB keyboard found under /sys/class/hidraw \
+                "No compatible RGB keyboard found \
                  (expected HID LampArray Usage Page 0x59 or Lenovo ITE 4-Zone 0xFF89/0xCC)"
             );
         }
@@ -304,24 +289,12 @@ impl KeyboardDevice {
     }
 
     pub fn open_device(info: DiscoveredDevice) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&info.hidraw_path)
-            .with_context(|| {
-                format!(
-                    "Cannot open {} ({:04x}:{:04x}, {}). Run `loq-ambience install-udev --apply` to grant hidraw permissions",
-                    info.hidraw_path.display(),
-                    info.vid,
-                    info.pid,
-                    info.protocol.label()
-                )
-            })?;
+        let backend = HidBackend::open(&info.hidraw_path)?;
 
         match info.protocol {
             DeviceProtocol::LampArray => {
                 let mut dev = Self {
-                    file,
+                    backend,
                     info,
                     attrs: ArrayAttributes {
                         lamp_count: 24,
@@ -361,7 +334,7 @@ impl KeyboardDevice {
                     .collect();
 
                 Ok(Self {
-                    file,
+                    backend,
                     info,
                     attrs: ArrayAttributes {
                         lamp_count: 4,
@@ -379,30 +352,10 @@ impl KeyboardDevice {
         }
     }
 
-    fn get_feature(&self, buf: &mut [u8]) -> Result<usize> {
-        let fd = self.file.as_raw_fd();
-        let ret = unsafe { libc::ioctl(fd, hidiocgfeature(buf.len()), buf.as_mut_ptr()) };
-        if ret < 0 {
-            let err = std::io::Error::last_os_error();
-            bail!("HIDIOCGFEATURE (report 0x{:02x}) failed: {}", buf[0], err);
-        }
-        Ok(ret as usize)
-    }
-
-    fn set_feature(&self, buf: &[u8]) -> Result<usize> {
-        let fd = self.file.as_raw_fd();
-        let ret = unsafe { libc::ioctl(fd, hidiocsfeature(buf.len()), buf.as_ptr()) };
-        if ret < 0 {
-            let err = std::io::Error::last_os_error();
-            bail!("HIDIOCSFEATURE (report 0x{:02x}) failed: {}", buf[0], err);
-        }
-        Ok(ret as usize)
-    }
-
     fn read_array_attributes(&self) -> Result<ArrayAttributes> {
         let mut buf = [0u8; 23];
         buf[0] = REPORT_ID_ATTRIBUTES;
-        self.get_feature(&mut buf)?;
+        self.backend.get_feature(&mut buf)?;
 
         let lamp_count = u16::from_le_bytes([buf[1], buf[2]]);
         let width_um = u32::from_le_bytes([buf[3], buf[4], buf[5], buf[6]]);
@@ -429,13 +382,13 @@ impl KeyboardDevice {
             let mut req = [0u8; 3];
             req[0] = REPORT_ID_LAMP_ATTR_REQ;
             req[1..3].copy_from_slice(&lamp_id.to_le_bytes());
-            if self.set_feature(&req).is_err() {
+            if self.backend.set_feature(&req).is_err() {
                 break;
             }
 
             let mut resp = [0u8; 29];
             resp[0] = REPORT_ID_LAMP_ATTR_RESP;
-            if self.get_feature(&mut resp).is_err() {
+            if self.backend.get_feature(&mut resp).is_err() {
                 break;
             }
 
@@ -470,7 +423,7 @@ impl KeyboardDevice {
         match self.info.protocol {
             DeviceProtocol::LampArray => {
                 let buf = [REPORT_ID_CONTROL, if autonomous { 1 } else { 0 }];
-                self.set_feature(&buf)?;
+                self.backend.set_feature(&buf)?;
                 self.autonomous = autonomous;
                 Ok(())
             }
@@ -507,27 +460,29 @@ impl KeyboardDevice {
                     buf[1] = batch_len;
                     buf[2] = if is_last { LAMP_UPDATE_COMPLETE } else { 0 };
 
-                    for i in 0..(batch_len as usize) {
-                        let lamp_id = (start + i) as u16;
+                    for (i, &color) in colors[start..end].iter().enumerate() {
+                        let lamp_id = self
+                            .normalized_lamps
+                            .get(start + i)
+                            .map(|l| l.id)
+                            .unwrap_or((start + i) as u16);
                         let id_off = 3 + i * 2;
                         buf[id_off..id_off + 2].copy_from_slice(&lamp_id.to_le_bytes());
 
-                        let c = colors[start + i];
                         let col_off = 19 + i * 4;
-                        buf[col_off] = c.r;
-                        buf[col_off + 1] = c.g;
-                        buf[col_off + 2] = c.b;
+                        buf[col_off..col_off + 3]
+                            .copy_from_slice(&lamp_rgb(color, self.raw_lamps.get(start + i)));
                         buf[col_off + 3] = 0xFF;
                     }
 
-                    self.set_feature(&buf)?;
+                    self.backend.set_feature(&buf)?;
                 }
                 Ok(())
             }
             DeviceProtocol::Ite4Zone => {
                 self.autonomous = false;
                 let buf = build_ite_4zone_report(colors);
-                self.set_feature(&buf)?;
+                self.backend.set_feature(&buf)?;
                 Ok(())
             }
         }
@@ -543,23 +498,23 @@ impl KeyboardDevice {
                 if self.attrs.lamp_count == 0 {
                     return Ok(());
                 }
-                let end_id = self.attrs.lamp_count - 1;
+                let ids = self.raw_lamps.iter().map(|lamp| lamp.id);
+                let start_id = ids.clone().min().unwrap_or(0);
+                let end_id = ids.max().unwrap_or(self.attrs.lamp_count - 1);
                 let mut buf = [0u8; 10];
                 buf[0] = REPORT_ID_RANGE_UPDATE;
                 buf[1] = LAMP_UPDATE_COMPLETE;
-                buf[2..4].copy_from_slice(&0u16.to_le_bytes());
+                buf[2..4].copy_from_slice(&start_id.to_le_bytes());
                 buf[4..6].copy_from_slice(&end_id.to_le_bytes());
-                buf[6] = color.r;
-                buf[7] = color.g;
-                buf[8] = color.b;
+                buf[6..9].copy_from_slice(&lamp_rgb(color, self.raw_lamps.first()));
                 buf[9] = 0xFF;
-                self.set_feature(&buf)?;
+                self.backend.set_feature(&buf)?;
                 Ok(())
             }
             DeviceProtocol::Ite4Zone => {
                 self.autonomous = false;
                 let buf = build_ite_4zone_report(&[color; 4]);
-                self.set_feature(&buf)?;
+                self.backend.set_feature(&buf)?;
                 Ok(())
             }
         }
@@ -586,7 +541,7 @@ impl Drop for KeyboardDevice {
 fn normalize_lamp_positions(attrs: &ArrayAttributes, raw: &[LampInfo]) -> Vec<LampPos> {
     let count = attrs.lamp_count as usize;
     if raw.len() != count || count == 0 {
-        return fallback_grid(count.max(24));
+        return fallback_grid(count.max(24), raw);
     }
 
     let min_x = raw.iter().map(|l| l.pos_x_um).min().unwrap_or(0);
@@ -601,7 +556,7 @@ fn normalize_lamp_positions(attrs: &ArrayAttributes, raw: &[LampInfo]) -> Vec<La
     let span_z = max_z.saturating_sub(min_z);
 
     if span_x == 0 && span_y == 0 && span_z == 0 {
-        return fallback_grid(count);
+        return fallback_grid(count, raw);
     }
 
     // Some keyboards use (X, Y) in the plane; others use (X, Z) with Y=0 (HID spec: +Z is front/toward user)
@@ -631,7 +586,16 @@ fn normalize_lamp_positions(attrs: &ArrayAttributes, raw: &[LampInfo]) -> Vec<La
         .collect()
 }
 
-fn fallback_grid(count: usize) -> Vec<LampPos> {
+fn fallback_grid(count: usize, raw: &[LampInfo]) -> Vec<LampPos> {
+    // Missing coordinates do not invalidate reported lamp IDs.
+    let mut grid = grid_positions(count);
+    for (pos, lamp) in grid.iter_mut().zip(raw) {
+        pos.id = lamp.id;
+    }
+    grid
+}
+
+fn grid_positions(count: usize) -> Vec<LampPos> {
     if count == 24 {
         return default_24_zone_layout();
     }
@@ -657,47 +621,6 @@ fn fallback_grid(count: usize) -> Vec<LampPos> {
             }
         })
         .collect()
-}
-
-pub fn udev_rule_content() -> String {
-    let mut rules = String::new();
-    rules.push_str("# Lenovo LOQ ITE 8258 RGB Keyboard (24-zone HID LampArray)\n");
-    rules.push_str(&format!(
-        "SUBSYSTEM==\"hidraw\", ATTRS{{idVendor}}==\"{:04x}\", ATTRS{{idProduct}}==\"{:04x}\", GROUP=\"wheel\", MODE=\"0660\", TAG+=\"uaccess\"\n",
-        LOQ_VID, LOQ_LAMPARRAY_PID
-    ));
-    rules.push_str("\n# Lenovo LOQ / Legion / IdeaPad Gaming ITE 8295 RGB Keyboards (4-zone RGB)\n");
-    for &pid in KNOWN_ITE_4ZONE_PIDS {
-        rules.push_str(&format!(
-            "SUBSYSTEM==\"hidraw\", ATTRS{{idVendor}}==\"{:04x}\", ATTRS{{idProduct}}==\"{:04x}\", GROUP=\"wheel\", MODE=\"0660\", TAG+=\"uaccess\"\n",
-            LOQ_VID, pid
-        ));
-    }
-
-    // Also include any other detected compatible RGB keyboard on this machine
-    let mut extras = Vec::new();
-    for dev in discover_devices() {
-        let already_known = dev.vid == LOQ_VID
-            && (dev.pid == LOQ_LAMPARRAY_PID || KNOWN_ITE_4ZONE_PIDS.contains(&dev.pid));
-        if !already_known && !extras.contains(&(dev.vid, dev.pid)) {
-            extras.push((dev.vid, dev.pid));
-        }
-    }
-    if !extras.is_empty() {
-        rules.push_str("\n# Auto-detected compatible RGB keyboard(s) on this system\n");
-        for (vid, pid) in extras {
-            rules.push_str(&format!(
-                "SUBSYSTEM==\"hidraw\", ATTRS{{idVendor}}==\"{:04x}\", ATTRS{{idProduct}}==\"{:04x}\", GROUP=\"wheel\", MODE=\"0660\", TAG+=\"uaccess\"\n",
-                vid, pid
-            ));
-        }
-    }
-
-    rules
-}
-
-pub fn udev_rule_path() -> &'static Path {
-    Path::new("/etc/udev/rules.d/60-loq-ambience.rules")
 }
 
 #[cfg(test)]
@@ -773,5 +696,50 @@ mod tests {
         assert!((layout[2].nx - 0.625).abs() < 1e-5);
         assert!((layout[3].nx - 0.875).abs() < 1e-5);
         assert!(layout.iter().all(|l| (l.ny - 0.5).abs() < 1e-5));
+    }
+
+    #[test]
+    fn descriptor_skips_payloads_and_truncated_items() {
+        for desc in [
+            &[0x46, 0x05, 0x59][..],
+            &[0x47, 0x05, 0x59, 0, 0],
+            &[0x06, 0x89, 0xff, 0x46, 0x85, 0xcc],
+            &[0xfe, 2, 0xaa, 0x05, 0x59],
+            &[0xfe, 3, 0xaa, 0x05, 0x59],
+            &[0xfe, 0],
+            &[0x47, 0x05, 0x59],
+        ] {
+            assert_eq!(detect_protocol_from_descriptor(LOQ_VID, desc), None);
+        }
+        let desc = [0xfe, 2, 0xaa, 0x05, 0x59, 0x06, 0x89, 0xff, 0x85, 0xcc];
+        assert_eq!(
+            detect_protocol_from_descriptor(LOQ_VID, &desc),
+            Some(DeviceProtocol::Ite4Zone)
+        );
+        assert_eq!(detect_protocol_from_descriptor(1, &desc), None);
+        let both = [0x85, 0xcc, 0x06, 0x89, 0xff, 0x07, 0x59, 0, 0, 0];
+        assert_eq!(
+            detect_protocol_from_descriptor(LOQ_VID, &both),
+            Some(DeviceProtocol::LampArray)
+        );
+    }
+
+    #[test]
+    fn scales_channels_with_rounding() {
+        assert_eq!(scale_channel(128, 0), 128);
+        assert_eq!(scale_channel(128, 255), 128);
+        assert_eq!(scale_channel(128, 15), 8);
+        assert_eq!(scale_channel(127, 15), 7);
+        assert_eq!(scale_channel(255, 100), 100);
+        assert_eq!(scale_channel(128, 100), 50);
+        assert_eq!(scale_channel(0, 100), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udev_grants_session_access_without_wheel() {
+        let rules = udev_rule_content();
+        assert!(!rules.contains(r#"GROUP="wheel""#));
+        assert!(rules.contains(r#"MODE="0660", TAG+="uaccess""#));
     }
 }

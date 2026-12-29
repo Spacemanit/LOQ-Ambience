@@ -200,6 +200,7 @@ pub const PRESETS: &[ColorPreset] = &[
 
 /// Quick-pick swatch palette for shifting primary/secondary colors in TUI.
 pub const SWATCHES: &[(&str, Rgb)] = &[
+    ("Arch Blue", Rgb::new(0x5f, 0xaf, 0xff)),
     ("Periwinkle", Rgb::new(0x87, 0xaf, 0xff)),
     ("Glacial Cyan", Rgb::new(0x87, 0xd7, 0xff)),
     ("Orchid Lilac", Rgb::new(0xd7, 0xaf, 0xff)),
@@ -213,3 +214,57 @@ pub const SWATCHES: &[(&str, Rgb)] = &[
     ("Electric Blue", Rgb::new(0x29, 0x79, 0xff)),
     ("Pure White", Rgb::new(0xff, 0xff, 0xff)),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_round_trip_and_validation() {
+        let c = Rgb::from_hex("#5fafff").unwrap();
+        assert_eq!(c, Rgb::new(0x5f, 0xaf, 0xff));
+        assert_eq!(c.to_hex(), "#5fafff");
+        assert_eq!(Rgb::from_hex("  ff00aa "), Some(Rgb::new(0xff, 0x00, 0xaa)));
+        assert_eq!(Rgb::from_hex("#fff"), None);
+        assert_eq!(Rgb::from_hex("#zzzzzz"), None);
+    }
+
+    #[test]
+    fn hsv_round_trip_preserves_colors() {
+        for &c in &[
+            Rgb::new(255, 0, 0),
+            Rgb::new(0, 255, 0),
+            Rgb::new(0, 0, 255),
+            Rgb::new(0x5f, 0xaf, 0xff),
+            Rgb::new(0xd7, 0xaf, 0xff),
+            Rgb::new(128, 128, 128),
+        ] {
+            let (h, s, v) = c.to_hsv();
+            let back = Rgb::from_hsv(h, s, v);
+            assert!((c.r as i16 - back.r as i16).abs() <= 1);
+            assert!((c.g as i16 - back.g as i16).abs() <= 1);
+            assert!((c.b as i16 - back.b as i16).abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn gradient_and_brightness_gamma_behave_expectedly() {
+        let stops = [Rgb::new(0, 0, 0), Rgb::new(100, 200, 250)];
+        assert_eq!(Rgb::sample_gradient(&stops, 0.0), stops[0]);
+        assert_eq!(Rgb::sample_gradient(&stops, 1.0), stops[1]);
+        assert_eq!(Rgb::sample_gradient(&stops, 0.5), Rgb::new(50, 100, 125));
+
+        let mid = Rgb::new(128, 128, 128);
+        let g1 = mid.apply_brightness_and_gamma(1.0, 1.0);
+        let g2 = mid.apply_brightness_and_gamma(1.0, 2.2);
+        assert!(g2.r < g1.r);
+        assert_eq!(mid.apply_brightness_and_gamma(0.0, 1.5), Rgb::BLACK);
+    }
+
+    #[test]
+    fn default_primary_is_in_swatches() {
+        assert!(SWATCHES
+            .iter()
+            .any(|(_, c)| *c == Rgb::new(0x5f, 0xaf, 0xff)));
+    }
+}

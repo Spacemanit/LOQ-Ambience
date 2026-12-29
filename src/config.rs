@@ -8,7 +8,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum LightMode {
-    /// Real-time screen-reflect Aura / Ambilight via Wayland wlr-screencopy
+    /// Real-time screen-reflect Aura / Ambilight
     Ambient,
     /// Single solid color across all zones
     Static,
@@ -18,9 +18,9 @@ pub enum LightMode {
     Wave,
     /// Organic sinusoidal breathing effect
     Breathing,
-    /// Auto-synced to ~/.config/ml4w/colors/colors.json (Matugen wallpaper palette)
+    /// Auto-synced to wallpaper Material You palette (Linux) or Windows DWM accent color
     Matugen,
-    /// Real-time PipeWire audio-reactive spectrum
+    /// Real-time audio-reactive FFT spectrum
     Audio,
     /// All LEDs turned off (host-controlled black)
     Off,
@@ -71,13 +71,22 @@ impl LightMode {
 
     pub fn description(self) -> &'static str {
         match self {
-            LightMode::Ambient => "Reflects live Wayland display colors across keyboard zones",
+            LightMode::Ambient => "Reflects live display colors across keyboard zones",
             LightMode::Static => "Uniform color across the entire keyboard",
             LightMode::Gradient => "Smooth multi-stop color sweep across zones",
             LightMode::Wave => "Flowing spectrum or dual-tone animation",
             LightMode::Breathing => "Gentle pulsing glow using primary/secondary colors",
-            LightMode::Matugen => "Auto-tracks current wallpaper Material You palette",
-            LightMode::Audio => "PipeWire FFT spectrum synced to system audio",
+            LightMode::Matugen => {
+                #[cfg(windows)]
+                {
+                    "Auto-tracks Windows DWM accent / wallpaper palette"
+                }
+                #[cfg(not(windows))]
+                {
+                    "Auto-tracks current wallpaper Material You palette"
+                }
+            }
+            LightMode::Audio => "Real-time FFT spectrum synced to system audio",
             LightMode::Off => "Blacks out all keyboard zones",
             LightMode::Hardware => "Hands control back to built-in Fn+Space effects",
         }
@@ -259,14 +268,33 @@ impl Config {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn socket_path() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         if !dir.is_empty() {
             return PathBuf::from(dir).join("loq-ambience.sock");
         }
     }
-    PathBuf::from("/tmp/loq-ambience.sock")
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/loq-ambience-{uid}.sock"))
 }
+
+#[cfg(target_os = "linux")]
+pub fn lock_path() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir).join("loq-ambience.lock");
+        }
+    }
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/loq-ambience-{uid}.lock"))
+}
+
+#[cfg(windows)]
+pub const WINDOWS_PIPE_NAME: &str = r"\\.\pipe\loq-ambience";
+
+#[cfg(windows)]
+pub const WINDOWS_MUTEX_NAME: &str = r"Local\loq-ambience-daemon-lock";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LampPos {
@@ -286,6 +314,8 @@ pub struct LogEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonSnapshot {
+    #[serde(default = "default_true")]
+    pub running: bool,
     pub pid: u32,
     pub uptime_secs: u64,
     pub config: Config,
@@ -306,5 +336,65 @@ pub struct DaemonSnapshot {
     pub audio_peaks: Vec<f32>,
     pub audio_active: bool,
     pub matugen_colors: Vec<(String, Rgb)>,
+    #[serde(default)]
+    pub matugen_source: String,
     pub logs: Vec<LogEntry>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_clamp_enforces_bounds() {
+        let mut cfg = Config {
+            brightness: 5.0,
+            saturation: -1.0,
+            smoothing: 2.0,
+            gamma: 0.2,
+            speed: 99.0,
+            fps: 240,
+            audio_gain: 0.0,
+            ..Config::default()
+        };
+        cfg.clamp();
+        assert_eq!(cfg.brightness, 1.0);
+        assert_eq!(cfg.saturation, 0.2);
+        assert_eq!(cfg.smoothing, 0.95);
+        assert_eq!(cfg.gamma, 1.0);
+        assert_eq!(cfg.speed, 4.0);
+        assert_eq!(cfg.fps, 60);
+        assert_eq!(cfg.audio_gain, 0.4);
+    }
+
+    #[test]
+    fn config_toml_round_trip() {
+        let orig = Config::default();
+        let raw = toml::to_string_pretty(&orig).unwrap();
+        let parsed: Config = toml::from_str(&raw).unwrap();
+        assert_eq!(parsed.mode, orig.mode);
+        assert_eq!(parsed.primary_color, orig.primary_color);
+        assert_eq!(parsed.fps, orig.fps);
+    }
+
+    #[test]
+    fn enum_cycles_wrap_cleanly() {
+        let mut r = CaptureRegion::Full;
+        for _ in 0..CaptureRegion::ALL.len() {
+            r = r.next();
+        }
+        assert_eq!(r, CaptureRegion::Full);
+        assert_eq!(r.prev().next(), CaptureRegion::Full);
+
+        let mut p = AudioPalette::Glacial;
+        for _ in 0..AudioPalette::ALL.len() {
+            p = p.next();
+        }
+        assert_eq!(p, AudioPalette::Glacial);
+        assert_eq!(p.prev().next(), AudioPalette::Glacial);
+    }
 }

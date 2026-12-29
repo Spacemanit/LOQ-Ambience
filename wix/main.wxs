@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="LOQ Ambience" Manufacturer="Manit Bisht" Language="1033"
+           Version="$(var.Version)" UpgradeCode="57DA97AF-C7F4-45B1-8F79-75434E446603">
+    <Package InstallerVersion="450" Compressed="yes" InstallScope="perMachine" Platform="x64"
+             Comments="LOQ Ambience ($(var.Profile) build)" />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="ProductICO" SourceFile="packaging\windows\loq-ambience.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ProductICO" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/Spacemanit/LOQ-Ambience" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="APPLICATIONFOLDER" Name="LOQ Ambience">
+          <Directory Id="Bin" Name="bin">
+            <Component Id="Executable" Guid="968C8A25-B255-4714-8A30-5D32D4AFBEE3" Win64="yes">
+              <File Id="LoqExe" Source="$(var.CargoTargetBinDir)\loq-ambience.exe" KeyPath="yes" />
+            </Component>
+            <Component Id="SystemPath" Guid="9BCAD929-9FF3-471B-9E06-F67CB20E0ACD" Win64="yes">
+              <RegistryValue Root="HKLM" Key="Software\LOQ Ambience" Name="Path"
+                             Value="[Bin]" Type="string" KeyPath="yes" />
+              <Environment Id="PATH" Name="PATH" Value="[Bin]" Permanent="no"
+                           Part="last" Action="set" System="yes" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="AppMenu" Name="LOQ Ambience">
+          <Component Id="StartMenuShortcut" Guid="1E552EC4-0709-4788-88CD-3AFF26523DD4" Win64="yes">
+            <Shortcut Id="LaunchLoq" Name="LOQ Ambience" Target="[Bin]loq-ambience.exe"
+                      WorkingDirectory="Bin" Icon="ProductICO" />
+            <RemoveFolder Id="RemoveAppMenu" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\LOQ Ambience" Name="Shortcut"
+                           Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Application" Title="LOQ Ambience" Level="1" Absent="disallow"
+             ConfigurableDirectory="APPLICATIONFOLDER" Display="expand">
+      <ComponentRef Id="Executable" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <Feature Id="PathFeature" Title="Add to system PATH" Level="1"
+               Description="Run loq-ambience from any terminal.">
+        <ComponentRef Id="SystemPath" />
+      </Feature>
+    </Feature>
+    <UIRef Id="WixUI_FeatureTree" />
+    <WixVariable Id="WixUILicenseRtf" Value="wix\License.rtf" />
+  </Product>
+</Wix>

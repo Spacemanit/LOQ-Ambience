@@ -4,7 +4,11 @@ use crate::daemon::ensure_daemon_running;
 use crate::ipc::{send_request, IpcRequest, IpcResponse};
 use anyhow::Result;
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind},
+    cursor,
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        MouseEventKind,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -60,7 +64,7 @@ impl PanelFocus {
     }
 }
 
-const CONTROL_COUNT: usize = 12;
+const CONTROL_COUNT: usize = 13;
 
 struct AppState {
     focus: PanelFocus,
@@ -70,6 +74,7 @@ struct AppState {
     snapshot: Option<DaemonSnapshot>,
     config: Config,
     last_non_off_mode: LightMode,
+    last_local_edit: Option<Instant>,
     status_toast: Option<(String, Color, Instant)>,
     started: Instant,
     should_quit: bool,
@@ -96,6 +101,7 @@ impl AppState {
             snapshot: None,
             config: cfg,
             last_non_off_mode: last_non_off,
+            last_local_edit: None,
             status_toast: None,
             started: Instant::now(),
             should_quit: false,
@@ -109,22 +115,30 @@ impl AppState {
 
     fn poll_daemon(&mut self) {
         if let Ok(IpcResponse::State { snapshot }) = send_request(&IpcRequest::GetState) {
-            if self.snapshot.is_none() {
-                // Sync local cursor with daemon's active config on initial connect
+            let sync_config = self.snapshot.is_none()
+                || self
+                    .last_local_edit
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(450));
+
+            if sync_config {
+                let initial = self.snapshot.is_none();
                 self.config = snapshot.config.clone();
-                if let Some(idx) = LightMode::ALL.iter().position(|&m| m == self.config.mode) {
-                    self.mode_cursor = idx;
+                if initial || self.focus != PanelFocus::Modes {
+                    if let Some(idx) = LightMode::ALL.iter().position(|&m| m == self.config.mode) {
+                        self.mode_cursor = idx;
+                    }
                 }
                 if !matches!(self.config.mode, LightMode::Off | LightMode::Hardware) {
                     self.last_non_off_mode = self.config.mode;
                 }
             }
-            self.snapshot = Some(snapshot);
+            self.snapshot = Some(*snapshot);
         }
     }
 
     fn push_config(&mut self, save: bool) {
         self.config.clamp();
+        self.last_local_edit = Some(Instant::now());
         if !matches!(self.config.mode, LightMode::Off | LightMode::Hardware) {
             self.last_non_off_mode = self.config.mode;
         }
@@ -134,7 +148,10 @@ impl AppState {
         }) {
             Ok(IpcResponse::Ok { .. }) => {
                 if save {
-                    self.toast("Saved config to ~/.config/loq-ambience/config.toml", C_MINT);
+                    self.toast(
+                        format!("Saved config to {}", Config::path().display()),
+                        C_MINT,
+                    );
                 }
             }
             Ok(IpcResponse::Error { message }) => {
@@ -205,9 +222,12 @@ impl AppState {
                 };
             }
             10 => {
-                self.config.wave_rainbow = !self.config.wave_rainbow;
+                self.config.audio_gain = (self.config.audio_gain + dir * 0.15).clamp(0.4, 3.0);
             }
             11 => {
+                self.config.wave_rainbow = !self.config.wave_rainbow;
+            }
+            12 => {
                 self.config.matugen_breathe = !self.config.matugen_breathe;
             }
             _ => {}
@@ -321,18 +341,43 @@ fn cycle_swatch(current: Rgb, delta: i32) -> Rgb {
     SWATCHES[next].1
 }
 
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture, cursor::Show);
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
 pub fn run_tui() -> Result<()> {
     // Auto-launch background daemon if not running yet
-    let _ = ensure_daemon_running();
+    let daemon_err = ensure_daemon_running().err().map(|e| e.to_string());
+
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        prev_hook(info);
+    }));
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    let _guard = TerminalGuard;
+
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
     let mut app = AppState::new();
+    if let Some(err) = daemon_err {
+        app.toast(format!("Daemon failed to start: {err}"), C_CORAL);
+    }
     app.poll_daemon();
 
     let mut last_poll = Instant::now() - Duration::from_secs(1);
@@ -372,13 +417,7 @@ pub fn run_tui() -> Result<()> {
         }
     };
 
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
+    drop(_guard);
 
     if app.stop_daemon_on_quit {
         let _ = send_request(&IpcRequest::Stop);
@@ -482,8 +521,14 @@ fn draw_header(f: &mut Frame, area: Rect, app: &AppState) {
                 Style::default().fg(C_MINT).add_modifier(Modifier::BOLD),
             )
         } else {
+            #[cfg(windows)]
+            let preview_hint =
+                "▲ VIRTUAL PREVIEW (disable Dynamic Lighting or close Vantage/Toolkit)";
+            #[cfg(not(windows))]
+            let preview_hint =
+                "▲ VIRTUAL PREVIEW (run `loq-ambience install-udev --apply` for hardware)";
             Span::styled(
-                "▲ VIRTUAL PREVIEW (run `loq-ambience install-udev` for hardware)",
+                preview_hint,
                 Style::default().fg(C_AMBER).add_modifier(Modifier::BOLD),
             )
         };
@@ -728,8 +773,13 @@ fn draw_keyboard_matrix(f: &mut Frame, area: Rect, app: &AppState) {
                 };
 
                 let dyn_lbl;
-                let lbl = if zone_count == 24 && r < 4 && c < 6 {
-                    key_labels[r][c]
+                let lbl = if zone_count == 24 {
+                    if let Some(&fixed) = key_labels.get(r).and_then(|row| row.get(c)) {
+                        fixed
+                    } else {
+                        dyn_lbl = format!("Z{:02}", idx + 1);
+                        &dyn_lbl
+                    }
                 } else {
                     dyn_lbl = format!("Z{:02}", idx + 1);
                     &dyn_lbl
@@ -966,14 +1016,23 @@ fn draw_controls(f: &mut Frame, area: Rect, app: &AppState) {
             cfg.audio_palette.label(),
             C_LILAC,
         ),
-        choice_row(
+        slider_row(
+            10,
             focused && app.control_cursor == 10,
+            "Audio Gain",
+            (cfg.audio_gain - 0.4) / 2.6,
+            bar_w,
+            format!("{:.2}x", cfg.audio_gain),
+            C_PINK,
+        ),
+        choice_row(
+            focused && app.control_cursor == 11,
             "Wave Style",
             if cfg.wave_rainbow { "Full Rainbow" } else { "Dual Palette" },
             C_PINK,
         ),
         choice_row(
-            focused && app.control_cursor == 11,
+            focused && app.control_cursor == 12,
             "Matugen Glow",
             if cfg.matugen_breathe { "Breathing ON" } else { "Static Lock" },
             C_MINT,
@@ -1071,7 +1130,7 @@ fn draw_telemetry_and_logs(f: &mut Frame, area: Rect, app: &AppState) {
         }
         LightMode::Ambient => {
             let ok = app.snapshot.as_ref().map(|s| s.capture_ok).unwrap_or(false);
-            let txt = if ok { "● SCREENCOPY" } else { "▲ STANDBY" };
+            let txt = if ok { "● LIVE CAPTURE" } else { "▲ STANDBY" };
             (
                 "󰍹 SCREEN AURA & LOG",
                 txt,
@@ -1170,10 +1229,26 @@ fn draw_telemetry_and_logs(f: &mut Frame, area: Rect, app: &AppState) {
                 spans.push(Span::styled(format!("{name} "), Style::default().fg(C_MUTED)));
             }
             lines.push(Line::from(spans));
-            lines.push(Line::from(Span::styled(
-                " Auto-synced with ~/.config/ml4w/colors/colors.json",
-                Style::default().fg(C_DIM),
-            )));
+            let src = app
+                .snapshot
+                .as_ref()
+                .map(|s| s.matugen_source.as_str())
+                .filter(|s| !s.is_empty());
+            let src_line = match src {
+                Some(s) => format!(" Synced: {s}"),
+                None => {
+                    #[cfg(windows)]
+                    {
+                        " Synced: Windows DWM Accent (or %APPDATA%\\loq-ambience\\colors.json)"
+                            .to_string()
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        " Auto-syncs Matugen / pywal / wallust / Hyprland colors".to_string()
+                    }
+                }
+            };
+            lines.push(Line::from(Span::styled(src_line, Style::default().fg(C_DIM))));
         }
         _ => {
             let stops = [
