@@ -2,9 +2,11 @@ use super::{Capture, SpectrumProcessor, CHUNK_SAMPLES};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WasapiError, WaveFormat};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 pub(super) fn run(capture: &Capture) {
-    let initialized = wasapi::initialize_mta().is_ok();
+    // SAFETY: Initialize COM MTA for WASAPI on this dedicated capture thread.
+    let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
     while capture.running() {
         if let Err(error) = stream(capture) {
             capture.status(format!("WASAPI: {error}, retrying"));
@@ -13,7 +15,7 @@ pub(super) fn run(capture: &Capture) {
     }
     if initialized {
         // SAFETY: Balance this thread's successful COM initialization after dropping clients.
-        unsafe { wasapi::deinitialize() };
+        unsafe { CoUninitialize() };
     }
 }
 

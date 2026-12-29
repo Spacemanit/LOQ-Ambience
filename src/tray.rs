@@ -68,7 +68,7 @@ fn build_tray_icon_rgba() -> Vec<u8> {
 }
 
 #[cfg(windows)]
-pub use platform::{is_autostart_enabled, set_autostart_enabled, TrayHandle};
+pub use platform::{set_autostart_enabled, TrayHandle};
 
 #[cfg(windows)]
 mod platform {
