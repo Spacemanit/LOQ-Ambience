@@ -256,7 +256,7 @@ impl AppState {
             }
             KeyCode::Char('r') => {
                 let _ = send_request(&IpcRequest::ReconnectHid);
-                self.toast("Reconnecting HID LampArray...", C_AMBER);
+                self.toast("Reconnecting HID keyboard...", C_AMBER);
             }
             KeyCode::Char('m') => {
                 let _ = send_request(&IpcRequest::ReloadMatugen);
@@ -594,72 +594,180 @@ fn draw_keyboard_matrix(f: &mut Frame, area: Rect, app: &AppState) {
         return;
     }
 
-    let cols = 6usize;
-    let rows = 4usize;
+    let zone_count = app
+        .snapshot
+        .as_ref()
+        .map(|s| s.lamp_count)
+        .unwrap_or_else(|| zones.len().max(24));
 
-    // Render 4 glowing rows of 6 keyboard zones, centered cleanly inside the card
     let mut lines: Vec<Line> = Vec::new();
     let avail_w = inner.width as usize;
-    let cell_w = ((avail_w.saturating_sub(4)) / cols).clamp(5, 11);
-    let gap = 1usize;
-    let total_row_w = cols * cell_w + (cols - 1) * gap;
-    let pad_left = avail_w.saturating_sub(total_row_w) / 2;
-    let pad_str = " ".repeat(pad_left);
 
-    let key_labels = [
-        ["ESC·F", "F4·F7", "F8·F11", "PRTSCR", "NUM", "MEDIA"],
-        ["TAB·Q", "W·E·R", "T·Y·U", "I·O·P", "BKSP", "7·8·9"],
-        ["CAPS", "A·S·D", "F·G·H", "J·K·L", "ENTER", "4·5·6"],
-        ["SHIFT", "Z·X·C", "SPACE", "V·B·N", "ARROWS", "1·2·3"],
-    ];
+    let pad_str = if zone_count == 4 {
+        // Dedicated 4-Zone Keyboard Matrix (e.g. Lenovo LOQ 15IRX9 / Legion ITE 8295)
+        let cols = 4usize;
+        let cell_w = ((avail_w.saturating_sub(6)) / cols).clamp(8, 18);
+        let gap = 1usize;
+        let total_row_w = cols * cell_w + (cols - 1) * gap;
+        let pad_left = avail_w.saturating_sub(total_row_w) / 2;
+        let pad = " ".repeat(pad_left);
 
-    for r in 0..rows {
-        let mut top_spans = vec![Span::raw(pad_str.clone())];
-        let mut bot_spans = vec![Span::raw(pad_str.clone())];
+        let zone_rows = [
+            ["ZONE 1", "ZONE 2", "ZONE 3", "ZONE 4"],
+            ["ESC · F1-F4", "F5-F9 · 5-8", "F10 · BKSP", "NUM · 7 8 9"],
+            ["TAB · Q W E R", "T Y U I · G H", "O P · ENTER", "4 5 6 · +"],
+            ["CTRL · Z X C", "SPACE · V B N", "SHIFT · ARW", "1 2 3 · 0"],
+        ];
 
+        lines.push(Line::raw(""));
+        for (r, row_labels) in zone_rows.iter().enumerate() {
+            let mut spans = vec![Span::raw(pad.clone())];
+            for (c, &lbl) in row_labels.iter().enumerate() {
+                let rgb = zones.get(c).copied().unwrap_or(Rgb::BLACK);
+                let bg = Color::Rgb(rgb.r, rgb.g, rgb.b);
+                let fg = if rgb.luma() > 0.52 {
+                    Color::Rgb(12, 14, 18)
+                } else {
+                    Color::Rgb(245, 248, 255)
+                };
+                let trimmed: String = lbl.chars().take(cell_w.saturating_sub(2)).collect();
+                let text_pad = cell_w.saturating_sub(trimmed.chars().count());
+                let lp = text_pad / 2;
+                let rp = text_pad - lp;
+                let cell = format!("{}{}{}", " ".repeat(lp), trimmed, " ".repeat(rp));
+                let style = if r == 0 {
+                    Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(fg).bg(bg)
+                };
+                spans.push(Span::styled(cell, style));
+                if c + 1 < cols {
+                    spans.push(Span::raw(" "));
+                }
+            }
+            lines.push(Line::from(spans));
+        }
+
+        // Bottom glow bevel + per-zone hex readout
+        let mut bar_spans = vec![Span::raw(pad.clone())];
+        let mut hex_spans = vec![Span::raw(pad.clone())];
         for c in 0..cols {
-            let idx = r * cols + c;
-            let rgb = zones.get(idx).copied().unwrap_or(Rgb::BLACK);
-            let bg = Color::Rgb(rgb.r, rgb.g, rgb.b);
-            let fg = if rgb.luma() > 0.52 {
-                Color::Rgb(12, 14, 18)
-            } else {
-                Color::Rgb(245, 248, 255)
-            };
-
-            let lbl = key_labels[r][c];
-            let trimmed: String = lbl.chars().take(cell_w.saturating_sub(2)).collect();
-            let text_pad = cell_w.saturating_sub(trimmed.len());
-            let lp = text_pad / 2;
-            let rp = text_pad - lp;
-            let label_cell = format!("{}{}{}", " ".repeat(lp), trimmed, " ".repeat(rp));
-
-            top_spans.push(Span::styled(
-                label_cell,
-                Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
-            ));
-
+            let rgb = zones.get(c).copied().unwrap_or(Rgb::BLACK);
             let bar_col = Color::Rgb(
                 (rgb.r as f32 * 0.65) as u8,
                 (rgb.g as f32 * 0.65) as u8,
                 (rgb.b as f32 * 0.65) as u8,
             );
-            bot_spans.push(Span::styled(
+            bar_spans.push(Span::styled(
                 "▀".repeat(cell_w),
                 Style::default().fg(bar_col).bg(BG_OLED),
             ));
-
+            let hex = rgb.to_hex().to_uppercase();
+            let text_pad = cell_w.saturating_sub(hex.len());
+            let lp = text_pad / 2;
+            let rp = text_pad - lp;
+            hex_spans.push(Span::styled(
+                format!("{}{}{}", " ".repeat(lp), hex, " ".repeat(rp)),
+                Style::default().fg(C_MUTED).bg(BG_OLED),
+            ));
             if c + 1 < cols {
-                top_spans.push(Span::raw(" "));
-                bot_spans.push(Span::raw(" "));
+                bar_spans.push(Span::raw(" "));
+                hex_spans.push(Span::raw(" "));
             }
         }
-        lines.push(Line::from(top_spans));
-        lines.push(Line::from(bot_spans));
-    }
+        lines.push(Line::from(bar_spans));
+        lines.push(Line::from(hex_spans));
+        if inner.height as usize > lines.len() + 1 {
+            lines.push(Line::raw(""));
+        }
+        pad
+    } else {
+        let (cols, rows) = if zone_count == 24 {
+            (6usize, 4usize)
+        } else {
+            let c = if zone_count <= 4 {
+                zone_count.max(1)
+            } else if zone_count <= 12 {
+                6
+            } else {
+                (zone_count as f32).sqrt().ceil() as usize
+            };
+            let r = zone_count.div_ceil(c).clamp(1, 4);
+            (c, r)
+        };
+
+        // Render glowing rows of keyboard zones, centered cleanly inside the card
+        let cell_w = ((avail_w.saturating_sub(4)) / cols).clamp(5, 11);
+        let gap = 1usize;
+        let total_row_w = cols * cell_w + (cols - 1) * gap;
+        let pad_left = avail_w.saturating_sub(total_row_w) / 2;
+        let pad = " ".repeat(pad_left);
+
+        let key_labels = [
+            ["ESC·F", "F4·F7", "F8·F11", "PRTSCR", "NUM", "MEDIA"],
+            ["TAB·Q", "W·E·R", "T·Y·U", "I·O·P", "BKSP", "7·8·9"],
+            ["CAPS", "A·S·D", "F·G·H", "J·K·L", "ENTER", "4·5·6"],
+            ["SHIFT", "Z·X·C", "SPACE", "V·B·N", "ARROWS", "1·2·3"],
+        ];
+
+        for r in 0..rows {
+            let mut top_spans = vec![Span::raw(pad.clone())];
+            let mut bot_spans = vec![Span::raw(pad.clone())];
+
+            for c in 0..cols {
+                let idx = r * cols + c;
+                if idx >= zone_count {
+                    break;
+                }
+                let rgb = zones.get(idx).copied().unwrap_or(Rgb::BLACK);
+                let bg = Color::Rgb(rgb.r, rgb.g, rgb.b);
+                let fg = if rgb.luma() > 0.52 {
+                    Color::Rgb(12, 14, 18)
+                } else {
+                    Color::Rgb(245, 248, 255)
+                };
+
+                let dyn_lbl;
+                let lbl = if zone_count == 24 && r < 4 && c < 6 {
+                    key_labels[r][c]
+                } else {
+                    dyn_lbl = format!("Z{:02}", idx + 1);
+                    &dyn_lbl
+                };
+                let trimmed: String = lbl.chars().take(cell_w.saturating_sub(2)).collect();
+                let text_pad = cell_w.saturating_sub(trimmed.chars().count());
+                let lp = text_pad / 2;
+                let rp = text_pad - lp;
+                let label_cell = format!("{}{}{}", " ".repeat(lp), trimmed, " ".repeat(rp));
+
+                top_spans.push(Span::styled(
+                    label_cell,
+                    Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+                ));
+
+                let bar_col = Color::Rgb(
+                    (rgb.r as f32 * 0.65) as u8,
+                    (rgb.g as f32 * 0.65) as u8,
+                    (rgb.b as f32 * 0.65) as u8,
+                );
+                bot_spans.push(Span::styled(
+                    "▀".repeat(cell_w),
+                    Style::default().fg(bar_col).bg(BG_OLED),
+                ));
+
+                if c + 1 < cols {
+                    top_spans.push(Span::raw(" "));
+                    bot_spans.push(Span::raw(" "));
+                }
+            }
+            lines.push(Line::from(top_spans));
+            lines.push(Line::from(bot_spans));
+        }
+        pad
+    };
 
     // Footer glow bar inside matrix card
-    if inner.height as usize > rows * 2 + 1 {
+    if inner.height as usize > lines.len() {
         let avg_col = Color::Rgb(avg_hex.r, avg_hex.g, avg_hex.b);
         lines.push(Line::from(vec![
             Span::raw(pad_str),

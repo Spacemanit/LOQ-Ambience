@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand};
 use color::Rgb;
 use config::{AudioPalette, CaptureRegion, Config, LightMode};
 use daemon::{ensure_daemon_running, run_daemon};
-use hid::{discover_lamparray_devices, udev_rule_content, udev_rule_path, LampArrayDevice};
+use hid::{discover_devices, udev_rule_content, udev_rule_path, KeyboardDevice};
 use ipc::{send_request, IpcRequest, IpcResponse};
 use std::fs;
 use std::path::PathBuf;
@@ -24,7 +24,7 @@ use std::process::Command;
 #[command(
     name = "loq-ambience",
     version,
-    about = "Real-time Aura / Ambilight RGB keyboard controller & OLED Bento TUI for Lenovo LOQ (HID LampArray) on Hyprland"
+    about = "Real-time Aura / Ambilight RGB keyboard controller & OLED Bento TUI for Lenovo LOQ / Legion (auto-detects 24-zone HID LampArray & 4-zone ITE 8295) on Wayland"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -101,11 +101,11 @@ enum Commands {
     },
     /// Stop the running daemon and restore Lenovo firmware autonomous lighting
     Stop,
-    /// Inspect HID LampArray devices and print physical lamp zone coordinates
+    /// Inspect compatible RGB keyboard HID devices and print zone coordinates
     Probe,
     /// Reload Matugen wallpaper colors immediately
     ReloadMatugen,
-    /// Print or install the udev rule granting non-root hidraw access to 048d:c693
+    /// Print or install the udev rule granting non-root hidraw access to supported LOQ / Legion RGB keyboards
     InstallUdev {
         /// Actually write the rule via sudo and reload udev
         #[arg(long)]
@@ -245,6 +245,9 @@ fn main() -> Result<()> {
                         },
                         snapshot.hid_path
                     );
+                    if !snapshot.hid_protocol.is_empty() {
+                        println!("  Protocol  : {}", snapshot.hid_protocol);
+                    }
                     if let Some(err) = &snapshot.hid_error {
                         println!("  HID Note  : {err}");
                     }
@@ -301,27 +304,35 @@ fn fetch_current_config() -> Result<Config> {
 }
 
 fn cmd_probe() -> Result<()> {
-    let devices = discover_lamparray_devices();
+    let devices = discover_devices();
     if devices.is_empty() {
-        println!("No HID LampArray devices (Usage Page 0x59) detected under /sys/class/hidraw.");
+        println!(
+            "No compatible RGB keyboard detected under /sys/class/hidraw \
+             (checked HID LampArray Usage Page 0x59 and Lenovo ITE 4-Zone 0xFF89/0xCC)."
+        );
         return Ok(());
     }
 
-    println!("Discovered {} HID LampArray device(s):", devices.len());
+    println!("Discovered {} compatible RGB keyboard device(s):", devices.len());
     for d in &devices {
         println!(
-            "  - {}  VID:PID={:04x}:{:04x}  Name=\"{}\"",
+            "  - {}  VID:PID={:04x}:{:04x}  Protocol=\"{}\"  Name=\"{}\"",
             d.hidraw_path.display(),
             d.vid,
             d.pid,
+            d.protocol.label(),
             d.name
         );
     }
 
     println!();
-    match LampArrayDevice::open_auto() {
+    match KeyboardDevice::open_auto() {
         Ok(dev) => {
-            println!("Opened {}:", dev.info.hidraw_path.display());
+            println!(
+                "Opened {} [{}]:",
+                dev.info.hidraw_path.display(),
+                dev.protocol().label()
+            );
             println!("  LampCount : {}", dev.attrs.lamp_count);
             println!(
                 "  Bounds(um): {} x {} x {}",
@@ -421,7 +432,7 @@ fn cmd_install_service(enable: bool) -> Result<()> {
 
     let content = format!(
         "[Unit]\n\
-         Description=LOQ Ambience — Real-time RGB Keyboard Daemon (HID LampArray)\n\
+         Description=LOQ Ambience — Real-time RGB Keyboard Daemon (HID LampArray / ITE 4-Zone)\n\
          After=graphical-session.target\n\
          PartOf=graphical-session.target\n\
          \n\

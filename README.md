@@ -1,9 +1,11 @@
 # LOQ Ambience
 
-Real-time **Aura / Ambilight** RGB keyboard controller, background daemon, and **OLED Bento-Grid TUI** written in Rust for **Lenovo LOQ** laptops (ITE 8258 `048d:c693`, native USB HID LampArray) on **Linux / Wayland (Hyprland)**.
+Real-time **Aura / Ambilight** RGB keyboard controller, background daemon, and **OLED Bento-Grid TUI** written in Rust for **Lenovo LOQ & Legion** laptops (auto-detecting both **24-zone HID LampArray** ITE 8258 `048d:c693` and **4-zone ITE 8295** `048d:c9xx` keyboards) on **Linux / Wayland**.
 
 ## Features
-- **Native USB HID LampArray (`hidraw`)**: Direct kernel feature-report control (`HIDIOCGFEATURE` / `HIDIOCSFEATURE`) for all 24 RGB zones with zero external C library dependencies.
+- **Automatic Hardware Detection (`hidraw`)**: Direct kernel feature-report control (`HIDIOCGFEATURE` / `HIDIOCSFEATURE`) with zero external C library dependencies — automatically detects and configures:
+  - **24-Zone HID LampArray** (Usage Page `0x59`, e.g., Lenovo LOQ 15AHP10 / ITE 8258 `048d:c693`)
+  - **4-Zone ITE 8295 RGB** (Vendor Usage Page `0xFF89` / Report ID `0xCC`, e.g., Lenovo LOQ 15IRX9 `048d:c993` & 2020–2024+ LOQ / Legion / IdeaPad Gaming `048d:c955`–`c995`)
 - **Real-Time Screen Aura (`ambient`)**: Native Wayland `zwlr_screencopy_manager_v1` capture via POSIX `memfd` SHM for smooth 30–60 FPS screen reflection — with vibrance boost, LED gamma correction, frame-rate-independent temporal smoothing, and selectable capture regions (`full`, `bottom`, `center`, `edges`).
 - **9 Built-in Modes**:
   1. `ambient` — Real-time screen-reflect Aura
@@ -19,9 +21,11 @@ Real-time **Aura / Ambilight** RGB keyboard controller, background daemon, and *
 - **OLED Bento-Grid TUI**: Pitch-black terminal UI with rounded Bento cards, a real-time 24-bit RGB keyboard matrix preview, smooth sliders, mode/preset pickers, live telemetry visualizer, and a timestamped daemon event journal.
 
 ## Requirements
-- Linux with a USB HID LampArray keyboard (tested on **Lenovo LOQ 15AHP10** / `048d:c693` ITE 8258 24-zone RGB)
+- Linux with a supported Lenovo RGB keyboard:
+  - **24-zone HID LampArray** (tested on **Lenovo LOQ 15AHP10** / `048d:c693` ITE 8258)
+  - **4-zone ITE 8295 RGB** (tested on **Lenovo LOQ 15IRX9** / `048d:c993`, and supports `048d:c995`, `c994`, `c985`, `c984`, `c983`, `c975`, `c973`, `c965`, `c963`, `c955`)
 - Rust toolchain (`cargo` / `rustc`)
-- Wayland compositor implementing `zwlr_screencopy_manager_v1` (e.g. Hyprland, Sway) for `ambient` mode
+- Wayland compositor implementing `zwlr_screencopy_manager_v1` (e.g. Hyprland, Niri, Sway) for `ambient` mode
 - `parec` & `pactl` (PipeWire-Pulse) for `audio` mode
 
 ## Installation
@@ -34,7 +38,7 @@ chmod +x install.sh
 ```
 
 ### One-Time Hardware Permission Setup (`udev`)
-Linux restricts `/dev/hidraw*` to `root` by default. Install the udev rule (`/etc/udev/rules.d/60-loq-ambience.rules`) to grant non-root access to `048d:c693`:
+Linux restricts `/dev/hidraw*` to `root` by default. Install the udev rule (`/etc/udev/rules.d/60-loq-ambience.rules`) to grant non-root access to supported 24-zone (`048d:c693`) and 4-zone (`048d:c9xx`) Lenovo ITE RGB controllers:
 
 ```bash
 loq-ambience install-udev --apply
@@ -58,7 +62,7 @@ loq-ambience set --saturation 1.5 --smoothing 0.55 --region bottom --fps 30 --sa
 loq-ambience status
 loq-ambience status --json
 
-# Probe HID LampArray zones & physical coordinates
+# Probe detected RGB keyboard (HID LampArray / ITE 4-Zone) & zone coordinates
 loq-ambience probe
 
 # Stop daemon & restore built-in Fn+Space firmware lighting
@@ -75,7 +79,7 @@ loq-ambience install-service --enable
 - `1`–`9`: Instant mode switch
 - `Space`: Quick toggle LEDs Off / On
 - `s`: Save configuration to `~/.config/loq-ambience/config.toml`
-- `r`: Retry HID LampArray hardware connection
+- `r`: Retry HID RGB keyboard hardware connection
 - `m`: Force-reload Matugen wallpaper palette
 - `q`: Detach TUI (keeps background daemon running)
 - `Q`: Stop daemon and restore Lenovo firmware lighting
