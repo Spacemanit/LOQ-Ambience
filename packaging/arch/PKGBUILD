@@ -5,7 +5,7 @@ pkgdesc="Real-time Aura / Ambilight RGB keyboard controller and OLED Bento TUI f
 arch=('x86_64')
 url="https://github.com/Spacemanit/LOQ-Ambience"
 license=('MIT')
-depends=('gcc-libs' 'glibc')
+depends=('glibc' 'libgcc')
 makedepends=('cargo')
 optdepends=('pipewire-pulse: system audio reactive spectrum mode (parec)'
             'pipewire: native PipeWire audio capture fallback (pw-record)')
