@@ -1,6 +1,6 @@
 # LOQ Ambience
 
-Real-time **Aura / Ambilight** RGB keyboard controller, background daemon, and **OLED Bento-Grid TUI** written in Rust for **Lenovo LOQ & Legion** laptops (auto-detecting both **24-zone HID LampArray** ITE 8258 `048d:c693` and **4-zone ITE 8295** `048d:c9xx` keyboards) on **Linux / Wayland**.
+Real-time **Aura / Ambilight** RGB keyboard controller, background daemon, written in Rust for **Lenovo LOQ & Legion** laptops (auto-detecting both **24-zone HID LampArray** ITE 8258 `048d:c693` and **4-zone ITE 8295** `048d:c9xx` keyboards) on **Linux / Wayland**.
 
 ## Features
 - **Automatic Hardware Detection (`hidraw`)**: Direct kernel feature-report control (`HIDIOCGFEATURE` / `HIDIOCSFEATURE`) with zero external C library dependencies — automatically detects and configures:
