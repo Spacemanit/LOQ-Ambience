@@ -1,12 +1,13 @@
 use crate::audio::AudioAnalyzer;
 use crate::capture::ScreenCapturer;
 use crate::color::Rgb;
-use crate::config::{Config, DaemonSnapshot, LampPos, LightMode, LogEntry};
+use crate::config::{Config, DaemonSnapshot, LampPos, LightMode, LogEntry, UpdateInfo};
 use crate::effects::EffectsEngine;
 use crate::hid::{default_preview_layout, KeyboardDevice};
 use crate::ipc::{daemon_is_running, spawn_detached_daemon, IpcRequest, IpcResponse, IpcServer};
 use crate::matugen::MatugenTheme;
 use crate::tray::{TrayAction, TrayHandle, TraySnapshot};
+use crate::updater;
 use anyhow::{bail, Result};
 use chrono::Local;
 use std::collections::VecDeque;
@@ -36,6 +37,7 @@ struct SharedState {
     audio_active: bool,
     matugen_colors: Vec<(String, Rgb)>,
     matugen_source: String,
+    update_available: Option<UpdateInfo>,
     logs: VecDeque<LogEntry>,
     reconnect_requested: bool,
     matugen_reload_requested: bool,
@@ -70,6 +72,7 @@ impl SharedState {
             audio_active: false,
             matugen_colors: Vec::new(),
             matugen_source: String::new(),
+            update_available: None,
             logs: VecDeque::with_capacity(48),
             reconnect_requested: false,
             matugen_reload_requested: false,
@@ -112,6 +115,7 @@ impl SharedState {
             audio_active: self.audio_active,
             matugen_colors: self.matugen_colors.clone(),
             matugen_source: self.matugen_source.clone(),
+            update_available: self.update_available.clone(),
             logs: self.logs.iter().cloned().collect(),
         }
     }
@@ -173,6 +177,47 @@ pub fn run_daemon(no_tray: bool) -> Result<()> {
         });
     });
 
+    // Spawn background update checker thread (respects config.auto_check_updates, never blocks startup)
+    let upd_running = running.clone();
+    let upd_shared = shared.clone();
+    let _update_handle = thread::spawn(move || {
+        // Short initial delay so daemon startup is completely instantaneous
+        for _ in 0..20 {
+            if !upd_running.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        const CHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
+        while upd_running.load(Ordering::Relaxed) {
+            let enabled = upd_shared.lock().unwrap().config.auto_check_updates;
+            if enabled {
+                if let Ok(found) = updater::check_latest_release() {
+                    let mut st = upd_shared.lock().unwrap();
+                    let newly_found = found
+                        .as_ref()
+                        .filter(|info| st.update_available.as_ref() != Some(info))
+                        .map(|info| info.latest_version.clone());
+                    st.update_available = found;
+                    if let Some(ver) = newly_found {
+                        st.push_log(
+                            "INFO",
+                            format!("Update available: v{ver} (run `loq-ambience update`)"),
+                        );
+                    }
+                }
+            } else {
+                upd_shared.lock().unwrap().update_available = None;
+            }
+            for _ in 0..CHECK_INTERVAL_SECS {
+                if !upd_running.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+    });
+
     // Optional Windows system tray icon (no-op on Linux)
     let tray_handle = if !no_tray {
         let tray_state_ref = shared.clone();
@@ -187,6 +232,7 @@ pub fn run_daemon(no_tray: bool) -> Result<()> {
                     brightness: st.config.brightness,
                     hid_connected: st.hid_connected,
                     device_name: st.hid_device_name.clone(),
+                    update_available: st.update_available.clone(),
                 }
             },
             move |action| {
@@ -532,6 +578,7 @@ pub fn run_daemon(no_tray: bool) -> Result<()> {
         let target_fps = match cfg.mode {
             LightMode::Hardware | LightMode::Off => 10,
             LightMode::Static | LightMode::Gradient if !cfg_dirty => 15,
+            LightMode::Custom if !cfg_dirty && !cfg.has_animated_custom_leds(lamps.len()) => 15,
             _ => cfg.fps.clamp(10, 60),
         };
         let frame_budget = Duration::from_secs_f64(1.0 / target_fps as f64);

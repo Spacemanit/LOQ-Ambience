@@ -1,5 +1,5 @@
 pkgname=loq-ambience
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Real-time Aura / Ambilight RGB keyboard controller and OLED Bento TUI for Lenovo LOQ / Legion"
 arch=('x86_64')

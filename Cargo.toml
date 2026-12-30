@@ -1,6 +1,6 @@
 [package]
 name = "loq-ambience"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["Manit Bisht"]
 license = "MIT"
@@ -21,12 +21,17 @@ ctrlc = { version = "3.4", features = ["termination"] }
 dirs = "5.0"
 ratatui = "0.29"
 rustfft = "6.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.11"
 toml = "0.8"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+flate2 = { version = "1.2", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
+tar = { version = "0.4", default-features = false }
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 x11rb = { version = "0.14", features = ["shm"] }
@@ -34,6 +39,7 @@ x11rb = { version = "0.14", features = ["shm"] }
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.29", default-features = false }
 wasapi = "0.29"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 windows = { version = "0.101", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",

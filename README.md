@@ -23,10 +23,11 @@ Automatically detects and drives both:
 - **Wallpaper / Theme Sync (`matugen`)**:
   - **Linux**: Auto-syncs Material You / wallpaper palettes from Matugen (flat & v2/v3 nested JSON), ML4W, pywal, wallust, Hyprland `colors.conf`, or `LOQ_AMBIENCE_COLORS_FILE`.
   - **Windows**: Automatically tracks your **Windows DWM wallpaper accent color & palette** in real time (or a custom `%APPDATA%\loq-ambience\colors.json`).
-- **Background Daemon + Windows System Tray**:
+- **Background Daemon, Windows System Tray & Cross-Platform Auto-Update**:
   - Detach the OLED Bento TUI anytime (`q`) while lighting keeps running in the background (Unix socket + `flock` on Linux, Named Pipe + Mutex on Windows).
-  - On **Windows**, the daemon also provides a lightweight **System Tray icon** to switch modes, adjust brightness, toggle LEDs, launch the Bento TUI, toggle Start with Windows, or quit and restore firmware lighting.
-- **9 Built-in Modes**:
+  - On **Windows**, the daemon also provides a lightweight **System Tray icon** to switch modes, adjust brightness, toggle LEDs, check for updates, launch the Bento TUI, toggle Start with Windows, or quit and restore firmware lighting.
+  - **Built-in Auto-Updater (`loq-ambience update`)**: Silently checks GitHub Releases in the background (opt out with `auto_check_updates = false` in `config.toml`), displays an update badge in the TUI & Windows System Tray, auto-detects your OS & install format (`.deb`, `.rpm`, `.pkg.tar.zst`, user binary `.tar.gz`, Windows `.msi`, or portable `.zip`), verifies downloads against `SHA256SUMS.txt`, and upgrades cleanly.
+- **10 Built-in Modes**:
   1. `ambient` — Real-time screen-reflect Aura
   2. `static` — Solid color
   3. `gradient` — Multi-zone color sweep + curated presets
@@ -34,8 +35,9 @@ Automatically detects and drives both:
   5. `breathing` — Organic sinusoidal glow
   6. `matugen` — Live wallpaper / Windows DWM accent palette sync
   7. `audio` — Real-time FFT audio spectrum visualizer
-  8. `off` — Blackout all zones
-  9. `hardware` — Cleanly hands control back to Lenovo's built-in `Fn+Space` firmware lighting
+  8. `custom` — **Custom LED Studio**: customize every individual LED's color (RGB sliders, swatches, `#RRGGBB` hex), per-LED brightness, and per-LED effect (`static`, `breathing`, `rainbow`, `off`)
+  9. `off` — Blackout all zones
+  10. `hardware` — Cleanly hands control back to Lenovo's built-in `Fn+Space` firmware lighting
 
 ---
 
@@ -103,6 +105,8 @@ loq-ambience mode ambient --save
 loq-ambience mode matugen
 loq-ambience mode audio
 loq-ambience mode static --color "#87d7ff" --brightness 80
+loq-ambience mode custom
+loq-ambience set-led 1 --color "#ff2a6d" --brightness 100 --effect breathing --activate --save
 loq-ambience set --saturation 1.5 --smoothing 0.55 --region bottom --fps 30 --save
 
 # Inspect status (or --json for Waybar / Quickshell / scripts)
@@ -114,6 +118,10 @@ loq-ambience probe
 
 # Stop daemon & restore built-in Fn+Space firmware lighting
 loq-ambience stop
+
+# Check for updates or install the latest GitHub Release (auto-detects OS/package & verifies SHA-256)
+loq-ambience update --check
+loq-ambience update
 
 # Auto-start at login (systemd / XDG autostart on Linux, Startup registry key on Windows)
 loq-ambience install-service --enable
@@ -132,12 +140,15 @@ loq-ambience daemon --detach --no-tray
 ---
 
 ## TUI Controls
-- `Tab` / `Shift+Tab`: Switch focus between **Modes**, **Presets**, and **Live Controls**
-- `↑` / `↓` (or `j` / `k`): Navigate items
-- `←` / `→` (or `h` / `l`) or mouse scroll: Adjust sliders / cycle options & color swatches
-- `1`–`9`: Instant mode switch
+- **Mouse**: Click modes, presets, panels, LED tiles, quick swatches, or click/drag sliders directly; scroll wheel adjusts values
+- `Tab` / `Shift+Tab`: Switch focus between panels (and between LED Map / LED Options in Custom Studio)
+- `↑` / `↓` / `←` / `→` (or `h/j/k/l`): Navigate items, move across LEDs, or adjust sliders (`Shift+←/→` for fine RGB steps)
+- `1`–`9`, `0`: Instant mode switch (`8` opens **Custom LED Studio**)
+- `e`: Open the full-screen **Custom LED Studio** (`[` / `]` switches LEDs, `#` edits `#RRGGBB` hex, `r` resets selected LED to Static White, `R` or clicking **[R] Reset White** resets all LEDs to Static White, `Esc` returns to main view)
+- `u`: Check & run the cross-platform updater (or click the header `↑ vX.Y.Z [u] Update` badge when available)
 - `Space`: Quick toggle LEDs Off / On
 - `s`: Save configuration to `config.toml`
+- `L`: Toggle Daemon Logs overlay
 - `r`: Retry HID RGB keyboard hardware connection
 - `m`: Force-reload wallpaper / Windows accent palette
 - `q`: Detach TUI (keeps background daemon running)

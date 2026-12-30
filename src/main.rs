@@ -9,11 +9,12 @@ mod ipc;
 mod matugen;
 mod tray;
 mod tui;
+mod updater;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use color::Rgb;
-use config::{AudioPalette, CaptureRegion, Config, LightMode};
+use config::{AudioPalette, CaptureRegion, Config, LedEffect, LightMode};
 use daemon::{ensure_daemon_running, run_daemon};
 use hid::{discover_devices, KeyboardDevice};
 use ipc::{send_request, IpcRequest, IpcResponse};
@@ -98,6 +99,26 @@ enum Commands {
         #[arg(short, long)]
         save: bool,
     },
+    /// Customize an individual LED in Custom mode (1-based LED index)
+    SetLed {
+        /// 1-based LED index (e.g. 1..24 for 24-zone, 1..4 for 4-zone)
+        index: usize,
+        /// Hex color for this LED (e.g. "#ff2a6d")
+        #[arg(short, long)]
+        color: Option<String>,
+        /// Per-LED brightness percentage (0..100)
+        #[arg(short, long)]
+        brightness: Option<u8>,
+        /// Per-LED effect (static, breathing, rainbow, off)
+        #[arg(short, long, value_enum)]
+        effect: Option<LedEffect>,
+        /// Switch active mode to custom immediately
+        #[arg(long)]
+        activate: bool,
+        /// Persist changes to config.toml
+        #[arg(short, long)]
+        save: bool,
+    },
     /// Show daemon & hardware status (supports --json for Waybar / Quickshell / scripts)
     Status {
         #[arg(long)]
@@ -123,9 +144,22 @@ enum Commands {
     },
     /// Remove automatic startup configuration
     UninstallService,
+    /// Check for updates on GitHub Releases and install for the detected OS/package format
+    Update {
+        /// Only check if a newer release is available without downloading or installing
+        #[arg(long)]
+        check: bool,
+        /// Reinstall the latest release even if already up to date
+        #[arg(long)]
+        force: bool,
+        /// Wait for Enter before exiting (used when launched from Windows system tray)
+        #[arg(long, hide = true)]
+        wait: bool,
+    },
 }
 
 fn main() -> Result<()> {
+    updater::cleanup_stale_update_artifacts();
     let cli = Cli::parse();
 
     match cli.command.unwrap_or(Commands::Tui) {
@@ -249,6 +283,54 @@ fn main() -> Result<()> {
             }
         }
 
+        Commands::SetLed {
+            index,
+            color,
+            brightness,
+            effect,
+            activate,
+            save,
+        } => {
+            if index == 0 {
+                bail!("LED index is 1-based (start at 1)");
+            }
+            ensure_daemon_running()?;
+            let mut cfg = fetch_current_config()?;
+            let zone_count = match send_request(&IpcRequest::GetState) {
+                Ok(IpcResponse::State { snapshot }) if snapshot.lamp_count > 0 => {
+                    snapshot.lamp_count
+                }
+                _ => 24,
+            };
+            if index > zone_count {
+                bail!("LED index {index} out of range (keyboard has {zone_count} LEDs)");
+            }
+            cfg.ensure_custom_leds(zone_count);
+            let led = &mut cfg.custom_leds[index - 1];
+            if let Some(hex) = color {
+                led.color =
+                    Rgb::from_hex(&hex).with_context(|| format!("Invalid hex color: {hex}"))?;
+            }
+            if let Some(b) = brightness {
+                led.brightness = (b.min(100) as f32) / 100.0;
+            }
+            if let Some(eff) = effect {
+                led.effect = eff;
+            }
+            if activate {
+                cfg.mode = LightMode::Custom;
+            }
+            cfg.clamp();
+            match send_request(&IpcRequest::SetConfig { config: cfg, save })? {
+                IpcResponse::Ok { .. } => {
+                    println!("Updated LED {index}");
+                    Ok(())
+                }
+                IpcResponse::Error { message } => bail!(message),
+                _ => Ok(()),
+            }
+        }
+
         Commands::Status { json } => match send_request(&IpcRequest::GetState) {
             Ok(IpcResponse::State { snapshot }) => {
                 if json {
@@ -282,6 +364,12 @@ fn main() -> Result<()> {
                     );
                     println!("  Brightness: {:.0}%", snapshot.config.brightness * 100.0);
                     println!("  Capture   : {}", snapshot.capture_status);
+                    if let Some(upd) = &snapshot.update_available {
+                        println!(
+                            "  Update    : v{} available (run `loq-ambience update`)",
+                            upd.latest_version
+                        );
+                    }
                 }
                 Ok(())
             }
@@ -322,6 +410,20 @@ fn main() -> Result<()> {
         Commands::InstallService { enable } => cmd_install_service(enable),
 
         Commands::UninstallService => cmd_uninstall_service(),
+
+        Commands::Update { check, force, wait } => {
+            let res = updater::run_update(check, force);
+            if wait {
+                if let Err(ref e) = res {
+                    eprintln!("\nUpdate error: {e:#}");
+                }
+                println!("\nPress Enter to close...");
+                let mut buf = String::new();
+                let _ = std::io::stdin().read_line(&mut buf);
+                return Ok(());
+            }
+            res
+        }
     }
 }
 

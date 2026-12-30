@@ -8,13 +8,13 @@ on:
         description: Version tag for a manual package build
         required: false
         type: string
-        default: v0.2.0
+        default: v0.3.0
 
 permissions:
   contents: write
 
 env:
-  TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag || 'v0.2.0' }}
+  TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag || 'v0.3.0' }}
 
 jobs:
   build-linux:

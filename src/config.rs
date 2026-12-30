@@ -22,6 +22,8 @@ pub enum LightMode {
     Matugen,
     /// Real-time audio-reactive FFT spectrum
     Audio,
+    /// Per-LED custom colors, brightness, and effects
+    Custom,
     /// All LEDs turned off (host-controlled black)
     Off,
     /// Release control back to Lenovo hardware firmware (Fn+Space autonomous mode)
@@ -37,6 +39,7 @@ impl LightMode {
         LightMode::Breathing,
         LightMode::Matugen,
         LightMode::Audio,
+        LightMode::Custom,
         LightMode::Off,
         LightMode::Hardware,
     ];
@@ -50,6 +53,7 @@ impl LightMode {
             LightMode::Breathing => "Breathing",
             LightMode::Matugen => "Matugen Sync",
             LightMode::Audio => "Audio Reactive",
+            LightMode::Custom => "Custom LEDs",
             LightMode::Off => "LEDs Off",
             LightMode::Hardware => "Firmware Auto",
         }
@@ -57,39 +61,92 @@ impl LightMode {
 
     pub fn icon(self) -> &'static str {
         match self {
-            LightMode::Ambient => "󰍹",
-            LightMode::Static => "󰏘",
-            LightMode::Gradient => "󰚰",
-            LightMode::Wave => "󰖌",
-            LightMode::Breathing => "󰔟",
-            LightMode::Matugen => "󰸉",
-            LightMode::Audio => "󰎈",
-            LightMode::Off => "󰌐",
-            LightMode::Hardware => "󰌌",
+            LightMode::Ambient => "◈",
+            LightMode::Static => "●",
+            LightMode::Gradient => "◐",
+            LightMode::Wave => "≈",
+            LightMode::Breathing => "◎",
+            LightMode::Matugen => "✦",
+            LightMode::Audio => "♫",
+            LightMode::Custom => "▦",
+            LightMode::Off => "○",
+            LightMode::Hardware => "⚙",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum LedEffect {
+    /// Solid custom color on this LED
+    Static,
+    /// Sinusoidal pulsing glow on this LED
+    Breathing,
+    /// Continuous rainbow hue cycle on this LED
+    Rainbow,
+    /// Turn this individual LED off
+    Off,
+}
+
+impl LedEffect {
+    pub const ALL: &'static [LedEffect] = &[
+        LedEffect::Static,
+        LedEffect::Breathing,
+        LedEffect::Rainbow,
+        LedEffect::Off,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LedEffect::Static => "Static",
+            LedEffect::Breathing => "Breathing",
+            LedEffect::Rainbow => "Rainbow",
+            LedEffect::Off => "Off",
         }
     }
 
-    pub fn description(self) -> &'static str {
+    pub fn symbol(self) -> &'static str {
         match self {
-            LightMode::Ambient => "Reflects live display colors across keyboard zones",
-            LightMode::Static => "Uniform color across the entire keyboard",
-            LightMode::Gradient => "Smooth multi-stop color sweep across zones",
-            LightMode::Wave => "Flowing spectrum or dual-tone animation",
-            LightMode::Breathing => "Gentle pulsing glow using primary/secondary colors",
-            LightMode::Matugen => {
-                #[cfg(windows)]
-                {
-                    "Auto-tracks Windows DWM accent / wallpaper palette"
-                }
-                #[cfg(not(windows))]
-                {
-                    "Auto-tracks current wallpaper Material You palette"
-                }
-            }
-            LightMode::Audio => "Real-time FFT spectrum synced to system audio",
-            LightMode::Off => "Blacks out all keyboard zones",
-            LightMode::Hardware => "Hands control back to built-in Fn+Space effects",
+            LedEffect::Static => "●",
+            LedEffect::Breathing => "◎",
+            LedEffect::Rainbow => "≈",
+            LedEffect::Off => "○",
         }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&e| e == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&e| e == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomLedConfig {
+    pub color: Rgb,
+    /// Per-LED brightness multiplier 0.0..=1.0
+    pub brightness: f32,
+    pub effect: LedEffect,
+}
+
+impl Default for CustomLedConfig {
+    fn default() -> Self {
+        Self {
+            color: Rgb::new(0x5f, 0xaf, 0xff),
+            brightness: 1.0,
+            effect: LedEffect::Static,
+        }
+    }
+}
+
+impl CustomLedConfig {
+    pub fn clamp(&mut self) {
+        self.brightness = self.brightness.clamp(0.0, 1.0);
     }
 }
 
@@ -206,6 +263,12 @@ pub struct Config {
     pub audio_gain: f32,
     /// Whether Matugen mode gently breathes
     pub matugen_breathe: bool,
+    /// Per-LED custom configurations (used in LightMode::Custom)
+    #[serde(default)]
+    pub custom_leds: Vec<CustomLedConfig>,
+    /// Automatically check GitHub Releases in the background for new versions
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for Config {
@@ -226,6 +289,8 @@ impl Default for Config {
             audio_palette: AudioPalette::Glacial,
             audio_gain: 1.25,
             matugen_breathe: true,
+            custom_leds: Vec::new(),
+            auto_check_updates: true,
         }
     }
 }
@@ -239,6 +304,40 @@ impl Config {
         self.speed = self.speed.clamp(0.1, 4.0);
         self.fps = self.fps.clamp(10, 60);
         self.audio_gain = self.audio_gain.clamp(0.4, 3.0);
+        for led in &mut self.custom_leds {
+            led.clamp();
+        }
+    }
+
+    pub fn custom_led(&self, idx: usize) -> CustomLedConfig {
+        self.custom_leds
+            .get(idx)
+            .copied()
+            .unwrap_or(CustomLedConfig {
+                color: self.primary_color,
+                brightness: 1.0,
+                effect: LedEffect::Static,
+            })
+    }
+
+    pub fn ensure_custom_leds(&mut self, count: usize) {
+        if self.custom_leds.len() < count {
+            let seed = CustomLedConfig {
+                color: self.primary_color,
+                brightness: 1.0,
+                effect: LedEffect::Static,
+            };
+            self.custom_leds.resize(count, seed);
+        }
+    }
+
+    pub fn has_animated_custom_leds(&self, count: usize) -> bool {
+        (0..count).any(|i| {
+            matches!(
+                self.custom_led(i).effect,
+                LedEffect::Breathing | LedEffect::Rainbow
+            )
+        })
     }
 
     pub fn path() -> PathBuf {
@@ -312,6 +411,13 @@ pub struct LogEntry {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub release_url: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonSnapshot {
     #[serde(default = "default_true")]
@@ -338,6 +444,8 @@ pub struct DaemonSnapshot {
     pub matugen_colors: Vec<(String, Rgb)>,
     #[serde(default)]
     pub matugen_source: String,
+    #[serde(default)]
+    pub update_available: Option<UpdateInfo>,
     pub logs: Vec<LogEntry>,
 }
 
@@ -396,5 +504,39 @@ mod tests {
         }
         assert_eq!(p, AudioPalette::Glacial);
         assert_eq!(p.prev().next(), AudioPalette::Glacial);
+
+        let mut e = LedEffect::Static;
+        for _ in 0..LedEffect::ALL.len() {
+            e = e.next();
+        }
+        assert_eq!(e, LedEffect::Static);
+        assert_eq!(e.prev().next(), LedEffect::Static);
+    }
+
+    #[test]
+    fn custom_leds_round_trip_and_clamp() {
+        let mut cfg = Config {
+            mode: LightMode::Custom,
+            ..Config::default()
+        };
+        cfg.ensure_custom_leds(4);
+        cfg.custom_leds[0] = CustomLedConfig {
+            color: Rgb::new(255, 0, 128),
+            brightness: 2.5,
+            effect: LedEffect::Breathing,
+        };
+        cfg.custom_leds[1].effect = LedEffect::Off;
+        cfg.clamp();
+
+        assert_eq!(cfg.custom_leds[0].brightness, 1.0);
+        assert!(cfg.has_animated_custom_leds(4));
+
+        let raw = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: Config = toml::from_str(&raw).unwrap();
+        assert_eq!(parsed.mode, LightMode::Custom);
+        assert_eq!(parsed.custom_leds.len(), 4);
+        assert_eq!(parsed.custom_leds[0].color, Rgb::new(255, 0, 128));
+        assert_eq!(parsed.custom_leds[0].effect, LedEffect::Breathing);
+        assert_eq!(parsed.custom_leds[1].effect, LedEffect::Off);
     }
 }

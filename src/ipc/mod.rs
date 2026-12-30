@@ -143,6 +143,7 @@ mod tests {
             audio_active: false,
             matugen_colors: vec![],
             matugen_source: String::new(),
+            update_available: None,
             logs: vec![],
         };
         round_trip(IpcResponse::State {

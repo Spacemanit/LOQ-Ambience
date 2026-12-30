@@ -1,6 +1,6 @@
 use crate::audio::AudioState;
 use crate::color::Rgb;
-use crate::config::{AudioPalette, Config, LampPos, LightMode};
+use crate::config::{AudioPalette, Config, LampPos, LedEffect, LightMode};
 use crate::matugen::MatugenTheme;
 
 pub struct EffectsEngine {
@@ -124,6 +124,7 @@ impl EffectsEngine {
                     .collect()
             }
             LightMode::Audio => render_audio_frame(cfg, lamps, time_secs, audio, matugen),
+            LightMode::Custom => render_custom_frame(cfg, lamps, time_secs),
             LightMode::Off | LightMode::Hardware => vec![Rgb::BLACK; lamps.len()],
         };
 
@@ -164,6 +165,30 @@ impl EffectsEngine {
 
         out
     }
+}
+
+fn render_custom_frame(cfg: &Config, lamps: &[LampPos], time_secs: f32) -> Vec<Rgb> {
+    let breath_theta = time_secs * cfg.speed * 1.45;
+    let breath_wave = 0.5 * (1.0 - breath_theta.cos());
+    let breath_level = 0.10 + 0.90 * breath_wave.powf(1.3);
+
+    lamps
+        .iter()
+        .enumerate()
+        .map(|(idx, lamp)| {
+            let led = cfg.custom_led(idx);
+            let br = led.brightness.clamp(0.0, 1.0);
+            match led.effect {
+                LedEffect::Off => Rgb::BLACK,
+                LedEffect::Static => led.color.scale(br),
+                LedEffect::Breathing => led.color.scale((br * breath_level).clamp(0.0, 1.0)),
+                LedEffect::Rainbow => {
+                    let hue = (time_secs * cfg.speed * 90.0 + lamp.nx * 180.0).rem_euclid(360.0);
+                    Rgb::from_hsv(hue, 0.95, br)
+                }
+            }
+        })
+        .collect()
 }
 
 fn audio_palette_color(palette: AudioPalette, frac: f32, time_secs: f32, matugen: &MatugenTheme) -> Rgb {
@@ -330,5 +355,48 @@ mod tests {
         let f2 = e2.render_frame(&cfg_low_gamma, &z4, 0.0, 0.033, None, &audio, &matugen);
 
         assert!(f2[0].r < f1[0].r);
+    }
+
+    #[test]
+    fn custom_mode_renders_individual_leds_and_effects() {
+        let z4 = default_4_zone_layout();
+        let matugen = MatugenTheme::default();
+        let audio = AudioState::default();
+
+        let mut cfg = Config {
+            mode: LightMode::Custom,
+            brightness: 1.0,
+            gamma: 1.0,
+            smoothing: 0.0,
+            ..Config::default()
+        };
+        cfg.ensure_custom_leds(4);
+        cfg.custom_leds[0] = crate::config::CustomLedConfig {
+            color: Rgb::new(200, 0, 0),
+            brightness: 1.0,
+            effect: LedEffect::Static,
+        };
+        cfg.custom_leds[1] = crate::config::CustomLedConfig {
+            color: Rgb::new(0, 200, 0),
+            brightness: 0.5,
+            effect: LedEffect::Static,
+        };
+        cfg.custom_leds[2] = crate::config::CustomLedConfig {
+            color: Rgb::new(0, 0, 200),
+            brightness: 1.0,
+            effect: LedEffect::Off,
+        };
+        cfg.custom_leds[3] = crate::config::CustomLedConfig {
+            color: Rgb::new(255, 255, 255),
+            brightness: 1.0,
+            effect: LedEffect::Rainbow,
+        };
+
+        let mut engine = EffectsEngine::new(4);
+        let frame = engine.render_frame(&cfg, &z4, 0.5, 0.033, None, &audio, &matugen);
+        assert_eq!(frame[0], Rgb::new(200, 0, 0));
+        assert_eq!(frame[1], Rgb::new(0, 100, 0));
+        assert_eq!(frame[2], Rgb::BLACK);
+        assert_ne!(frame[3], Rgb::BLACK);
     }
 }

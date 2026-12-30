@@ -1,4 +1,4 @@
-use crate::config::LightMode;
+use crate::config::{LightMode, UpdateInfo};
 use std::sync::{atomic::AtomicBool, Arc};
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -8,6 +8,7 @@ pub struct TraySnapshot {
     pub brightness: f32,
     pub hid_connected: bool,
     pub device_name: String,
+    pub update_available: Option<UpdateInfo>,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -140,18 +141,26 @@ mod platform {
     }
 
     fn launch_tui_window() {
+        launch_console_subcommand("LOQ Ambience", &["tui"]);
+    }
+
+    fn launch_update_window() {
+        launch_console_subcommand("LOQ Ambience Update", &["update", "--wait"]);
+    }
+
+    fn launch_console_subcommand(title: &str, args: &[&str]) {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
         if Command::new("wt.exe")
-            .args(["--title", "LOQ Ambience"])
+            .args(["--title", title])
             .arg(&exe)
-            .arg("tui")
+            .args(args)
             .spawn()
             .is_err()
         {
             let _ = Command::new(exe)
-                .arg("tui")
+                .args(args)
                 .creation_flags(0x0000_0010)
                 .spawn();
         }
@@ -215,6 +224,7 @@ mod platform {
         let reconnect = MenuItem::new("Reconnect Keyboard", true, None);
         let autostart =
             CheckMenuItem::new("Start with Windows", true, is_autostart_enabled(), None);
+        let update_item = MenuItem::new("Check for Updates...", true, None);
         let quit = MenuItem::new("Quit (Restore Firmware)", true, None);
         let menu = Menu::with_items(&[
             &open,
@@ -224,6 +234,7 @@ mod platform {
             &toggle,
             &reconnect,
             &autostart,
+            &update_item,
             &PredefinedMenuItem::separator(),
             &quit,
         ])?;
@@ -242,6 +253,7 @@ mod platform {
         }
         let mut refresh = Instant::now();
         let mut last_open: Option<Instant> = None;
+        let mut last_update_ver: Option<String> = None;
         'pump: while running.load(Ordering::Relaxed) {
             unsafe {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -277,6 +289,8 @@ mod platform {
                     on_action(TrayAction::ToggleLeds);
                 } else if id == reconnect.id() {
                     on_action(TrayAction::ReconnectHid);
+                } else if id == update_item.id() {
+                    launch_update_window();
                 } else if id == quit.id() {
                     on_action(TrayAction::Quit);
                     break 'pump;
@@ -303,6 +317,18 @@ mod platform {
                     if item.is_checked() != checked {
                         item.set_checked(checked);
                     }
+                }
+                let update_ver = state
+                    .update_available
+                    .as_ref()
+                    .map(|u| u.latest_version.clone());
+                if update_ver != last_update_ver {
+                    let label = match &update_ver {
+                        Some(v) => format!("Update Available (v{v})..."),
+                        None => "Check for Updates...".to_string(),
+                    };
+                    update_item.set_text(label);
+                    last_update_ver = update_ver;
                 }
                 let device = if state.hid_connected {
                     &state.device_name
