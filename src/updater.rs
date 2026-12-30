@@ -666,7 +666,7 @@ fn extract_windows_binary(zip_path: &Path, tmp_dir: &Path) -> Result<PathBuf> {
     let mut archive = zip::ZipArchive::new(file).context("Invalid Windows release ZIP archive")?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let name = entry.name().to_string();
+        let name = entry.name()?.into_owned();
         if Path::new(&name)
             .file_name()
             .and_then(|n| n.to_str())
