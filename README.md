@@ -1,168 +1,97 @@
 # LOQ Ambience
 
-Real-time **Aura / Ambilight** RGB keyboard controller, background daemon, and OLED Bento TUI written in Rust for **Lenovo LOQ & Legion** laptops — supporting **Linux (all distros)** and **Windows 10/11**, with zero external C build dependencies.
+LOQ Ambience controls the RGB keyboard on supported Lenovo laptops running Linux or Windows. You can have the lights follow the colors on your screen, react to whatever's playing, or set each zone by hand.
 
-Automatically detects and drives both:
-- **24-Zone HID LampArray** (Usage Page `0x59`, e.g., Lenovo LOQ 15AHP10 / ITE 8258 `048d:c693`)
-- **4-Zone ITE 8295 RGB** (Vendor Usage Page `0xFF89` / Report ID `0xCC`, e.g., Lenovo LOQ 15IRX9 `048d:c993` & 2020–2024+ LOQ / Legion / IdeaPad Gaming `048d:c955`–`c995`)
+It supports 24-zone HID LampArray keyboards, like the one in the LOQ 15AHP10, and ITE 8295 4-zone keyboards found in some LOQ, Legion, and IdeaPad Gaming models. If you're unsure about yours, run `loq-ambience probe` after installing to see what the app detects.
 
----
+## Install
 
-## Features
+Download the x86-64 build for your system from [GitHub Releases][releases]. Run the Linux install commands from the folder where you downloaded the package.
 
-- **Cross-Platform Native HID**:
-  - **Linux**: Direct `/dev/hidraw*` feature-report ioctls (`HIDIOCGFEATURE` / `HIDIOCSFEATURE`) with proper HID report descriptor item parsing and distro-universal `uaccess` udev rules.
-  - **Windows**: Native Win32 SetupAPI + `hid.dll` (`HidD_GetFeature` / `HidD_SetFeature`) with automatic feature-report length padding — no extra drivers required.
-- **Real-Time Screen Aura (`ambient`)**:
-  - **Linux Wayland**: Native `zwlr_screencopy_manager_v1` via POSIX `memfd` SHM (Hyprland, Sway, Niri, River, etc.), including 10-bit display formats (`Xrgb2101010`/`Abgr2101010`), monitor hotplug handling, and non-blocking timeouts.
-  - **Linux X11**: Pure-Rust `x11rb` capture using fast MIT-SHM with automatic `GetImage` fallback.
-  - **Windows**: Hardware-accelerated **DXGI Desktop Duplication** (including HDR `R10G10B10A2` & `R16G16B16A16F` tone-mapping) with automatic **GDI `BitBlt`** fallback.
-- **Real-Time Audio Spectrum (`audio`)**:
-  - **Linux**: PipeWire / PulseAudio monitor capture (`parec` with automatic `pw-record` fallback) + 2048-pt Hann FFT.
-  - **Windows**: Native **WASAPI Loopback** capture with automatic default-device switching.
-- **Wallpaper / Theme Sync (`matugen`)**:
-  - **Linux**: Auto-syncs Material You / wallpaper palettes from Matugen (flat & v2/v3 nested JSON), ML4W, pywal, wallust, Hyprland `colors.conf`, or `LOQ_AMBIENCE_COLORS_FILE`.
-  - **Windows**: Automatically tracks your **Windows DWM wallpaper accent color & palette** in real time (or a custom `%APPDATA%\loq-ambience\colors.json`).
-- **Background Daemon, Windows System Tray & Cross-Platform Auto-Update**:
-  - Detach the OLED Bento TUI anytime (`q`) while lighting keeps running in the background (Unix socket + `flock` on Linux, Named Pipe + Mutex on Windows).
-  - On **Windows**, the daemon also provides a lightweight **System Tray icon** to switch modes, adjust brightness, toggle LEDs, check for updates, launch the Bento TUI, toggle Start with Windows, or quit and restore firmware lighting.
-  - **Built-in Auto-Updater (`loq-ambience update`)**: Silently checks GitHub Releases in the background (opt out with `auto_check_updates = false` in `config.toml`), displays an update badge in the TUI & Windows System Tray, auto-detects your OS & install format (`.deb`, `.rpm`, `.pkg.tar.zst`, user binary `.tar.gz`, Windows `.msi`, or portable `.zip`), verifies downloads against `SHA256SUMS.txt`, and upgrades cleanly.
-- **10 Built-in Modes**:
-  1. `ambient` — Real-time screen-reflect Aura
-  2. `static` — Solid color
-  3. `gradient` — Multi-zone color sweep + curated presets
-  4. `wave` — Flowing rainbow or dual-tone wave
-  5. `breathing` — Organic sinusoidal glow
-  6. `matugen` — Live wallpaper / Windows DWM accent palette sync
-  7. `audio` — Real-time FFT audio spectrum visualizer
-  8. `custom` — **Custom LED Studio**: customize every individual LED's color (RGB sliders, swatches, `#RRGGBB` hex), per-LED brightness, and per-LED effect (`static`, `breathing`, `rainbow`, `off`)
-  9. `off` — Blackout all zones
-  10. `hardware` — Cleanly hands control back to Lenovo's built-in `Fn+Space` firmware lighting
+| System | What to download and run |
+| --- | --- |
+| Windows 10 or 11 | Run the `.msi` and open **LOQ Ambience** from the Start menu. |
+| Debian, Ubuntu, or Mint | Download the `.deb` and run `sudo apt install ./loq-ambience_*_amd64.deb`. |
+| Fedora, RHEL, or openSUSE | Download the `.rpm` and run `sudo dnf install ./loq-ambience-*.x86_64.rpm` or `sudo zypper install ./loq-ambience-*.x86_64.rpm` on openSUSE. |
+| Arch Linux and derivatives | Download the `.pkg.tar.zst` and run `sudo pacman -U ./loq-ambience-*-x86_64.pkg.tar.zst`. |
+| Portable / manual install | On Windows, extract the ZIP and run `loq-ambience.exe`. On glibc-based Linux, extract the `.tar.gz` into its own folder and run `./install.sh`. |
 
----
+The Linux tarball installs to `~/.local/bin` by default. Make sure that directory is on your `PATH`, then grant keyboard access once with `loq-ambience install-udev --apply`. The `.deb`, `.rpm`, and Arch packages install the access rules for you. The repo also includes an [Arch PKGBUILD](packaging/arch/PKGBUILD).
 
-## Installation
+## First run
 
-Download prebuilt packages for your platform from the **[GitHub Releases](https://github.com/Spacemanit/LOQ-Ambience/releases)** page:
+Run `loq-ambience` to open the terminal interface. On Windows, you can also launch it from Start after an MSI install. For the portable build, use `.\loq-ambience.exe` in PowerShell wherever the examples use `loq-ambience`.
 
-### Windows 10 / 11
-- **Installer (Recommended)**: Download `loq-ambience-v*-x86_64-windows.msi` and run it. Installs `loq-ambience` to `Program Files`, adds it to `PATH`, and creates a Start Menu shortcut.
-- **Portable**: Download `loq-ambience-v*-x86_64-pc-windows-msvc.zip`, extract, and run `loq-ambience.exe`.
+Click a mode in the left sidebar or use <kbd>Tab</kbd> to move focus, then select it with the arrow keys and <kbd>Enter</kbd>. **Settings** shows the controls for the active mode. In color modes, open **Presets** to try a palette. Press <kbd>s</kbd> to save your settings or <kbd>?</kbd> to see the shortcuts.
 
-> **Windows Note:** If LOQ Ambience opens in Virtual Preview mode, disable **Windows 11 Dynamic Lighting** (*Settings → Personalization → Dynamic Lighting*) and close **Lenovo Vantage** / **Lenovo Legion Toolkit** if they hold exclusive HID control of the keyboard.
+| Mode | What it does |
+| --- | --- |
+| `ambient` | Matches the colors on your screen. On Linux, it needs an X11 session or a Wayland compositor with `wlr-screencopy` support. |
+| `audio` | Moves the lights with your system audio. On Linux, install `parec` for PulseAudio or PipeWire-Pulse, or `pw-record` for PipeWire. |
+| `matugen` | Follows your Windows accent color or a Linux theme palette from Matugen, ML4W, pywal, wallust, or Hyprland. Set `LOQ_AMBIENCE_COLORS_FILE` to point to your own palette file. |
+| `static`, `gradient`, `wave`, `breathing` | Set a solid color, blend colors across zones, or run a wave or pulse. |
+| `custom` | Give each zone its own color, brightness, and effect. |
+| `off` | Turns the lights off. |
+| `hardware` | Gives control back to the keyboard firmware so you can use <kbd>Fn</kbd> + <kbd>Space</kbd>. |
 
-### Debian / Ubuntu / Linux Mint / Pop!_OS (`.deb`)
-```bash
-sudo apt install ./loq-ambience_*_amd64.deb
-```
-*(Automatically installs `/usr/bin/loq-ambience`, udev rules, and systemd user unit.)*
+Press <kbd>q</kbd> to close the interface and keep the lights running. Press <kbd>Q</kbd> or run `loq-ambience stop` to stop the background process and restore Lenovo's lighting controls. On Windows, the tray icon lets you switch modes, change brightness, or reopen the interface.
 
-### Fedora / RHEL / openSUSE (`.rpm`)
-```bash
-sudo dnf install ./loq-ambience-*.x86_64.rpm
-# or on openSUSE:
-sudo zypper install ./loq-ambience-*.x86_64.rpm
+## Customize individual zones
+
+Choose **Custom** or press <kbd>8</kbd> to open the editor. Pick a zone in the map at the top, then change its color, brightness, or effect in the pane below. Click a swatch, use the RGB sliders, or press <kbd>#</kbd> to enter a hex color. Each zone can be static, breathing, rainbow, or off.
+
+Both reset buttons set the affected zones to solid white (`#FFFFFF`) at 100% zone brightness.
+
+- <kbd>r</kbd> or **Reset LED** resets the selected zone.
+- <kbd>Shift</kbd> + <kbd>R</kbd> or **Reset White** resets all zones.
+- <kbd>s</kbd> saves your layout. <kbd>Esc</kbd> returns to the main view with Custom mode still active.
+
+## Command-line examples
+
+```sh
+# Set a solid color and remember it next time
+loq-ambience mode static --color "#87d7ff" --brightness 80 --save
+
+# Make the first zone breathe pink and switch to Custom mode
+loq-ambience set-led 1 --color "#ff2a6d" --effect breathing --activate --save
+
+# Read the current status from a script or status bar
+loq-ambience status --json
 ```
 
-### Arch Linux / CachyOS / EndeavourOS / Manjaro (`.pkg.tar.zst`)
-```bash
-sudo pacman -U ./loq-ambience-*-x86_64.pkg.tar.zst
-```
-An AUR-ready `PKGBUILD` is also included in [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD).
+Run `loq-ambience --help` for all commands. To start lighting when you sign in, run `loq-ambience install-service --enable`. To remove that startup entry, run `loq-ambience uninstall-service`.
 
-### Generic Linux (Void, Gentoo, NixOS, Alpine, Manual `.tar.gz`)
-```bash
-tar -xzf loq-ambience-v*-x86_64-unknown-linux-gnu.tar.gz
-cd loq-ambience-v*-x86_64-unknown-linux-gnu
-./install.sh
-```
+## Updates
 
-### Build from Source (Linux & Windows)
-```bash
+LOQ Ambience checks GitHub Releases in the background. Press <kbd>u</kbd> in the main view, use **Check for Updates** in the Windows tray, or run `loq-ambience update` when you're ready to install. The updater picks the package for your existing installation and checks it against the release's `SHA256SUMS.txt` before installing.
+
+Use `loq-ambience update --check` to check without installing. To turn off background checks, set `auto_check_updates = false` in your config file and restart LOQ Ambience with `loq-ambience stop` followed by `loq-ambience`.
+
+The config file lives at `~/.config/loq-ambience/config.toml` on Linux (under `$XDG_CONFIG_HOME` if set) or `%APPDATA%\loq-ambience\config.toml` on Windows.
+
+## If the keyboard stays dark
+
+In **Virtual Preview**, the lighting is shown in the terminal only. Run `loq-ambience probe` to see if the app can find your keyboard.
+
+- On **Linux**, if you installed manually, run `loq-ambience install-udev --apply` to grant keyboard access.
+- On **Windows**, try closing Lenovo Vantage or Legion Toolkit. On Windows 11, you can also turn off **Dynamic Lighting** under **Settings → Personalization**.
+
+After making a change, press <kbd>r</kbd> from the main view to reconnect. Press <kbd>Shift</kbd> + <kbd>L</kbd> there to see the background process logs.
+
+## Build from source
+
+With a stable Rust toolchain and your platform's build tools installed, run the following commands.
+
+```sh
 git clone https://github.com/Spacemanit/LOQ-Ambience.git
 cd LOQ-Ambience
-cargo build --release
-```
-On Linux, you can also run `./install.sh` to build and install to `~/.local/bin/loq-ambience`.
-
-### Linux One-Time Hardware Permission Setup (Manual/Source Installs)
-Package installs (`.deb`, `.rpm`, `.pkg.tar.zst`) install udev rules automatically. If you built from source or used a user-only tarball install, run:
-```bash
-loq-ambience install-udev --apply
-loq-ambience probe
+cargo build --release --locked
 ```
 
----
-
-## Usage
-
-```bash
-# Launch the interactive OLED Bento TUI (auto-starts the background daemon)
-loq-ambience
-
-# Quick CLI control (great for keybinds, scripts, & wallpaper hooks)
-loq-ambience mode ambient --save
-loq-ambience mode matugen
-loq-ambience mode audio
-loq-ambience mode static --color "#87d7ff" --brightness 80
-loq-ambience mode custom
-loq-ambience set-led 1 --color "#ff2a6d" --brightness 100 --effect breathing --activate --save
-loq-ambience set --saturation 1.5 --smoothing 0.55 --region bottom --fps 30 --save
-
-# Inspect status (or --json for Waybar / Quickshell / scripts)
-loq-ambience status
-loq-ambience status --json
-
-# Probe detected RGB keyboard (HID LampArray / ITE 4-Zone) & zone coordinates
-loq-ambience probe
-
-# Stop daemon & restore built-in Fn+Space firmware lighting
-loq-ambience stop
-
-# Check for updates or install the latest GitHub Release (auto-detects OS/package & verifies SHA-256)
-loq-ambience update --check
-loq-ambience update
-
-# Auto-start at login (systemd / XDG autostart on Linux, Startup registry key on Windows)
-loq-ambience install-service --enable
-loq-ambience uninstall-service
-```
-
-### Headless Daemon Options
-```bash
-# Run detached in the background (with system tray on Windows)
-loq-ambience daemon --detach
-
-# Run detached on Windows without the system tray icon
-loq-ambience daemon --detach --no-tray
-```
-
----
-
-## TUI Controls
-- **Mouse**: Click modes, presets, panels, LED tiles, quick swatches, or click/drag sliders directly; scroll wheel adjusts values
-- `Tab` / `Shift+Tab`: Switch focus between panels (and between LED Map / LED Options in Custom Studio)
-- `↑` / `↓` / `←` / `→` (or `h/j/k/l`): Navigate items, move across LEDs, or adjust sliders (`Shift+←/→` for fine RGB steps)
-- `1`–`9`, `0`: Instant mode switch (`8` opens **Custom LED Studio**)
-- `e`: Open the full-screen **Custom LED Studio** (`[` / `]` switches LEDs, `#` edits `#RRGGBB` hex, `r` resets selected LED to Static White, `R` or clicking **[R] Reset White** resets all LEDs to Static White, `Esc` returns to main view)
-- `u`: Check & run the cross-platform updater (or click the header `↑ vX.Y.Z [u] Update` badge when available)
-- `Space`: Quick toggle LEDs Off / On
-- `s`: Save configuration to `config.toml`
-- `L`: Toggle Daemon Logs overlay
-- `r`: Retry HID RGB keyboard hardware connection
-- `m`: Force-reload wallpaper / Windows accent palette
-- `q`: Detach TUI (keeps background daemon running)
-- `Q`: Stop daemon and restore Lenovo firmware lighting
-
----
-
-## Requirements
-- **Hardware**: Lenovo LOQ / Legion / IdeaPad Gaming RGB keyboard:
-  - 24-zone HID LampArray (`048d:c693` ITE 8258 or any standard USB HID LampArray Usage Page `0x59`)
-  - 4-zone ITE 8295 RGB (`048d:c995`, `c994`, `c993`, `c985`, `c984`, `c983`, `c975`, `c973`, `c965`, `c963`, `c955`)
-- **Linux `ambient` mode**: wlroots Wayland compositor (`zwlr_screencopy_manager_v1`, e.g., Hyprland, Sway, Niri) or X11 session
-- **Linux `audio` mode**: `parec` (PipeWire-Pulse / PulseAudio) or `pw-record` (PipeWire)
-- **Windows**: Windows 10 or Windows 11 (x64)
+From the repo folder, run `./target/release/loq-ambience` on Linux or `.\target\release\loq-ambience.exe` in PowerShell on Windows. On Linux, `./install.sh` builds and installs it to `~/.local/bin` by default.
 
 ## License
+
 [MIT](LICENSE)
+
+[releases]: https://github.com/Spacemanit/LOQ-Ambience/releases
