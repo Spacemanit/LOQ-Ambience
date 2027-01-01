@@ -1,4 +1,10 @@
 # LOQ Ambience
+<img width="1918" height="1069" alt="image" src="https://github.com/user-attachments/assets/bb37ab7a-daab-437b-97a5-229c8ce6b9c1" />
+
+
+https://github.com/user-attachments/assets/40601ed0-3c9c-46c7-b175-903943512f9a
+
+
 
 LOQ Ambience controls the RGB keyboard on supported Lenovo laptops running Linux or Windows. You can have the lights follow the colors on your screen, react to whatever's playing, or set each zone by hand.
 
